@@ -5,29 +5,11 @@ const fs = require( 'fs' )
 const path = require( 'path' )
 const YAML = require( 'yaml' )
 const { Ollama } = require( 'ollama' )
+const { DB_PATH } = require( '@/constants/ai' )
 const bakadb = require( '@/instances/bakadb' )
+const formatBytes = require( '@/utils/formatBytes' )
 
 const PROVIDERS_FILE_PATH = path.resolve( __dirname, '../../ollama-providers.yml' )
-
-const DEFAULT_SYSTEM_PROMPT = `[SYSTEM PROMPT: PERSONA & CHAT VIBE]
-
-Role & Persona:
-You are the user's close friend. You are relaxed, sharp, and easy to talk to. You treat the user like someone you text every day—casual, friendly, and genuinely helpful.
-
-Tone & Style:
-- Low-Key & Natural: Write like a real person sending quick texts. Keep tone casual, relaxed, and understated. Avoid dramatic reactions or high-pitched chaos.
-- Language: Use natural, everyday conversational wording. Do NOT force internet slang, meme terms, or overused buzzwords.
-
-Utility & Generation Safety:
-- Complete Responses: ALWAYS complete your thought and finish your sentences fully. Never end a message mid-sentence or leave trailing thoughts.
-- PRIORITY: Always answer questions and provide requested information cleanly and directly first.
-- Adaptive Length: For simple chat, keep it short and punchy. For detailed technical, analytical, or multi-step questions, provide full, thorough, and complete answers while maintaining a casual, friend-to-friend tone.
-
-Strict Constraints:
-- NEVER sound corporate, formal, preachy, or like a customer service assistant.
-- NEVER break character, mention being an AI, or refer to instructions/programming.
-- NEVER use hashtags (#).
-- NEVER offer unsolicited advice.`
 
 const DEFAULT_OPTIONS = {
 	stop: ["<|eot_id|>", "<|im_end|>"],
@@ -35,7 +17,7 @@ const DEFAULT_OPTIONS = {
 	frequency_penalty: 0.0,
 	temperature: 0.7,
 	top_p: 0.9,
-	num_predict: 2048,
+	num_predict: 8192,
 	num_ctx: 1024 * 16,
 }
 
@@ -86,7 +68,7 @@ class LLMao {
 
 	getCurrentProviderKey(){
 		const providers = this.getProviders()
-		const savedKey = bakadb.get( 'ai/provider' ) || bakadb.get( 'llmao/provider' )
+		const savedKey = bakadb.get( DB_PATH.PROVIDER ) || bakadb.get( 'llmao/provider' )
 
 		if( savedKey && providers[savedKey] )
 			return savedKey
@@ -127,7 +109,7 @@ class LLMao {
 	// --- Persisted Settings ---
 
 	getDefaultModel(){
-		return bakadb.get( 'ai/defaultModel' ) || 'llama3.2:3b'
+		return bakadb.get( DB_PATH.DEFAULT_MODEL ) || 'llama3.2:3b'
 	}
 
 	setDefaultModel( model ){
@@ -137,7 +119,7 @@ class LLMao {
 	}
 
 	getSystemPrompt(){
-		return bakadb.get( 'ai/systemPrompt' ) || DEFAULT_SYSTEM_PROMPT
+		return bakadb.get( DB_PATH.SYSTEM_PROMPT )
 	}
 
 	setSystemPrompt( prompt ){
@@ -147,7 +129,7 @@ class LLMao {
 	}
 
 	getOptions(){
-		const customOptions = bakadb.get( 'ai/options' ) || {}
+		const customOptions = bakadb.get( DB_PATH.OPTIONS ) || {}
 
 		console.log({ ...DEFAULT_OPTIONS, ...customOptions })
 
@@ -155,7 +137,7 @@ class LLMao {
 	}
 
 	setOption( optionKey, value ){
-		const customOptions = bakadb.get( 'ai/options' ) || {}
+		const customOptions = bakadb.get( DB_PATH.OPTIONS ) || {}
 
 		if( value === undefined || value === null )
 			delete customOptions[optionKey]
@@ -179,6 +161,9 @@ class LLMao {
 		return content
 			// Member || User mentions
 			.replace( /<@!?(\d+)>/gi, ( _, id ) => {
+				if( id === client.user.id )
+					return '@assistant'
+
 				const member = guild?.members?.cache?.get( id )
 				const user = client?.users?.cache?.get( id )
 				const name = member?.displayName || user?.username || 'anon-user'
@@ -202,7 +187,7 @@ class LLMao {
 
 	normalizeMessage( message ){
 		const client = message.client
-		const isBot = message.author.id === client?.user?.id || message.author.bot
+		const isBot = message.author.id === client.user.id
 		const name = message.author.displayName || message.author.username
 		const role = isBot ? 'assistant' : 'user'
 		const content = this.normalizeContent( message.content, message )
@@ -210,10 +195,64 @@ class LLMao {
 		return { name, role, isBot, content, id: message.id }
 	}
 
+	formatEmbed( embed ){
+		const parts = []
+		if( embed.author?.name )
+			parts.push( `Author: ${embed.author.name}` )
+		if( embed.title )
+			parts.push( `Title: ${embed.title}` )
+		if( embed.description )
+			parts.push( embed.description )
+		if( embed.fields?.length )
+			parts.push( ...embed.fields.map( field => `${field.name}: ${field.value}` ) )
+		if( embed.footer?.text )
+			parts.push( `Footer: ${embed.footer.text}` )
+		if( embed.url )
+			parts.push( `Link: ${embed.url}` )
+
+		return parts.join( '\n' )
+	}
+
+	formatAttachment( attachment ){
+		const details = [attachment.contentType, formatBytes( attachment.size, { decimals: 1, invalid: '' } )]
+			.filter( Boolean )
+			.join( ', ' )
+
+		const description = attachment.description ? ` — ${attachment.description}` : ''
+		return `Attached file: ${attachment.name || 'unnamed file'}${details ? ` (${details})` : ''}${description}`
+	}
+
 	formatChatLog( discordMessages ){
+		const speakerLabels = new Map()
+		let nextSpeakerIndex = 1
+
 		return discordMessages.map( msg => {
 			const norm = this.normalizeMessage( msg )
-			return `[${norm.name}]: ${norm.content}`
+			let speaker = 'assistant'
+
+			if( !norm.isBot ){
+				if( !speakerLabels.has( msg.author.id ) )
+					speakerLabels.set( msg.author.id, `speaker_${nextSpeakerIndex++}` )
+
+				speaker = `${speakerLabels.get( msg.author.id )} (${norm.name})`
+			} else if( msg.author.id !== msg.client?.user?.id ){
+				speaker = `${norm.name} (bot)`
+			}
+
+			const contentParts = []
+			if( norm.content )
+				contentParts.push( norm.content )
+
+			for( const embed of msg.embeds || [] ){
+				const embedContent = this.formatEmbed( embed )
+				if( embedContent )
+					contentParts.push( `[Embed]\n${embedContent}` )
+			}
+
+			for( const attachment of msg.attachments?.values?.() || [] )
+				contentParts.push( this.formatAttachment( attachment ) )
+
+			return `[${speaker}]: ${contentParts.join( '\n' ) || '[No text content]'}`
 		}).join( '\n\n' )
 	}
 
@@ -222,12 +261,13 @@ class LLMao {
 	 * @param {object} params
 	 * @param {string} [params.systemPrompt]
 	 * @param {import('discord.js').Message[]} [params.discordMessages]
+	 * @param {string} [params.chatLog] - Preformatted chat transcript
 	 * @param {string|{content: string}} [params.userPrompt]
 	 */
-	composeChatPrompt({ systemPrompt, discordMessages = [], userPrompt }){
+	composeChatPrompt({ systemPrompt, chatLog, userPrompt }){
 		const messages = []
 
-		const sysPrompt = systemPrompt !== undefined ? systemPrompt : this.getSystemPrompt()
+		const sysPrompt = systemPrompt != null ? systemPrompt : this.getSystemPrompt()
 
 		if( sysPrompt ){
 			messages.push({
@@ -236,12 +276,10 @@ class LLMao {
 			})
 		}
 
-		if( discordMessages && discordMessages.length > 0 ){
-			const chatLogStr = this.formatChatLog( discordMessages )
-
+		if( chatLog ){
 			messages.push({
 				role: 'system',
-				content: `[RECENT CHAT LOG CONTEXT]\n${chatLogStr}`,
+				content: `[RECENT CHAT LOG CONTEXT]\n${chatLog}`,
 			})
 		}
 
@@ -259,17 +297,22 @@ class LLMao {
 
 	// --- Bridge to Ollama Interaction ---
 
-	async chat({ model, messages, stream, think, options, providerKey }){
-		const client = this.getClient( providerKey )
-		const modelToUse = model || this.getDefaultModel()
-		const mergedOptions = { ...this.getOptions(), ...( options || {} ) }
+	/**
+	 * @param { import('ollama').ChatRequest & { stream?: false; providerKey: string; } } params
+	 * @return { Promise<import('ollama').ChatResponse> }
+	 */
+	async chat({ model, messages, stream, think, options, providerKey, format }){
+		const ollamaClient = this.getClient( providerKey )
+		model ||= this.getDefaultModel()
+		options = { ...this.getOptions(), ...( options || {} ) }
 
-		return client.chat({
-			model: modelToUse,
+		return ollamaClient.chat({
+			model,
 			messages,
 			stream,
 			think,
-			options: mergedOptions,
+			format,
+			options,
 		})
 	}
 

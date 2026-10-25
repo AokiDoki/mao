@@ -12,7 +12,11 @@ const BakaCache = require( '@/libs/bakadb/cache' )
  * @typedef {keyof typeof DEFAULT_STATES} Tag
  */
 
-const TRANSIENT_TAGS = [ 'is-command', 'is-ai-message', 'is-sed-ignored' ]
+const TRANSIENT_TAGS = [
+	'is-command',
+	'is-ai-message',
+	'is-sed-ignored',
+]
 
 const DEFAULT_STATES = {
 	'answers': {

@@ -9,6 +9,7 @@
 	"scripts": {
 		"start": "node .",
 		"dev": "node . --dev",
+		"dev2": "nodemon --signal SIGHUP . --dev",
 		"eslint": "npx eslint .",
 		"ollama-start": "docker compose -f docker-compose.ollama.yml up -d",
 		"ollama-stop": "docker compose -f docker-compose.ollama.yml down"

@@ -114,6 +114,40 @@ class SegmentedTTLMap {
 	}
 
 	/**
+	 * Schedule an entry to expire at a specific timestamp.
+	 * @param {string} key
+	 * @param {number} timestamp
+	 * @returns {this}
+	 */
+	scheduleFor(key, timestamp) {
+		const entry = this._entries.get(key)
+		if (!entry) return this
+
+		if (entry.expireAt)
+			this.queue.remove(key, entry.expireAt)
+
+		const expireAt = typeof timestamp === 'number' && timestamp > Date.now()
+			? timestamp
+			: undefined
+
+		entry.expireAt = expireAt
+		if (expireAt)
+			this.queue.push(key, expireAt)
+
+		return this
+	}
+
+	/**
+	 * Reset the TTL of an entry.
+	 * @param {string} key
+	 * @param {number} ttlMs
+	 * @returns {this}
+	 */
+	resetTTL(key, ttlMs) {
+		return this.scheduleFor(key, Date.now() + ttlMs)
+	}
+
+	/**
 	 * Remove all entries without invoking `onExpire`.
 	 */
 	clear() {

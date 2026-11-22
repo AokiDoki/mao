@@ -205,11 +205,11 @@ class LLMao {
 	/**
 	 * Everything a message says, as text: its content, embeds and attachments.
 	 * @param {import('discord.js').Message} message
+	 * @param {string} [content] - already-normalized content, to avoid redoing the work
 	 * @returns {string}
 	 */
-	describeMessage( message ){
+	describeMessage( message, content = this.normalizeContent( message.content, message ) ){
 		const parts = []
-		const content = this.normalizeContent( message.content, message )
 
 		if( content )
 			parts.push( content )
@@ -256,9 +256,12 @@ class LLMao {
 
 	/**
 	 * Turns Discord messages into ordered transcript entries, with reply links
-	 * resolved to transcript indexes.
+	 * resolved to transcript indexes. Each entry carries `content` (text plus
+	 * embed and attachment blocks, for the transcript) and `text` (the author's
+	 * own words only, for style metrics).
 	 * @param {import('discord.js').Message[]} discordMessages
 	 * @param {Map<string, string>} [speakerLabels]
+	 * @returns {object[]}
 	 */
 	buildTranscript( discordMessages, speakerLabels = new Map() ){
 		const entries = []
@@ -281,7 +284,10 @@ class LLMao {
 				createdTimestamp: norm.createdTimestamp,
 				replyToId: norm.replyToId,
 				replyToIndex: null,
-				content: this.describeMessage( message ),
+				content: this.describeMessage( message, norm.content ),
+				// The author's own words only, without embed/attachment blocks,
+				// so style metrics are not skewed by machine-generated text.
+				text: norm.content,
 			})
 		}
 
@@ -334,6 +340,115 @@ class LLMao {
 		return entries
 			.map( entry => this.formatTranscriptLine( entry, focusIndex, options ) )
 			.join( '\n' )
+	}
+
+	/**
+	 * Emoji in a normalized message: unicode pictographs plus the `:name:` form
+	 * that `normalizeContent` produces for custom server emoji.
+	 * @param {string} content
+	 * @returns {number}
+	 */
+	countEmojis( content ){
+		const unicode = content.match( /\p{Extended_Pictographic}/gu )?.length ?? 0
+		// Custom emoji, as `normalizeContent` renders them. Must start with a
+		// letter, so `11:44:42` is not counted as an emoji.
+		const custom = content.match( /:[a-z][a-z0-9_+-]*:/gi )?.length ?? 0
+
+		return unicode + custom
+	}
+
+	/**
+	 * One line describing how the humans in this channel actually type, worked
+	 * out from the transcript with no model call. Form only — length, casing,
+	 * punctuation, emoji, reply habits — so it never argues with the persona or
+	 * the judge's tone choice. Bots and the assistant's own turns are excluded:
+	 * the point is how *they* type, not what Mao already sounds like.
+	 *
+	 * @param {object[]} entries - from `buildTranscript`
+	 * @param {{ minSample?: number, maxLength?: number }} [options]
+	 * @returns {string} empty when there are too few messages to mean anything
+	 */
+	buildStyleProfile( entries, options = {} ){
+		const minSample = options.minSample ?? 8
+		const maxLength = options.maxLength ?? 200
+
+		// `entry.text` is the author's own words; embed and attachment blocks are
+		// excluded because they are machine-generated and would skew the metrics.
+		const humanEntries = entries
+			.filter( entry => !entry.isSelf && !entry.isBot )
+			.map( entry => ({ entry, text: ( entry.text ?? '' ).replace( /\s+/g, ' ' ).trim() }) )
+			.filter( ( { text } ) => text )
+
+		if( humanEntries.length < minSample )
+			return ''
+
+		const messages = humanEntries.map( ( { text } ) => text )
+		const wordCounts = messages.map( content => content.split( ' ' ).filter( Boolean ).length )
+		const avgWords = wordCounts.reduce( ( sum, count ) => sum + count, 0 ) / messages.length
+
+		const share = predicate => messages.filter( predicate ).length / messages.length
+
+		const noTerminalPunct = share( content => !/[.!?…]["')\]]*$/.test( content.trim() ) )
+
+		// Only messages that actually open with a letter can say anything about
+		// casing; ones opening with an emoji or digit are left out of the share.
+		const letterStarts = messages
+			.map( content => content.trim() )
+			.filter( content => /^[a-zа-яё]/i.test( content ) )
+		const lowercaseStart = letterStarts.length
+			? letterStarts.filter( content => content[0] === content[0].toLowerCase() ).length / letterStarts.length
+			: null
+
+		const emojiPerMessage = messages
+			.reduce( ( sum, content ) => sum + this.countEmojis( content ), 0 ) / messages.length
+		const replies = humanEntries.filter( ( { entry } ) => entry.replyToIndex != null ).length / humanEntries.length
+
+		const clauses = []
+
+		if( avgWords < 8 )
+			clauses.push( `short messages (~${Math.round( avgWords )} words)` )
+		else if( avgWords < 20 )
+			clauses.push( `medium-length messages (~${Math.round( avgWords )} words)` )
+		else
+			clauses.push( `long messages (~${Math.round( avgWords )} words)` )
+
+		if( lowercaseStart != null && lowercaseStart >= 0.75 )
+			clauses.push( 'mostly lowercase' )
+		else if( lowercaseStart != null && lowercaseStart <= 0.2 )
+			clauses.push( 'normal capitalisation' )
+
+		if( noTerminalPunct >= 0.7 )
+			clauses.push( 'usually no trailing punctuation' )
+		else if( noTerminalPunct <= 0.2 )
+			clauses.push( 'properly punctuated' )
+
+		if( emojiPerMessage >= 0.75 )
+			clauses.push( 'emoji-heavy' )
+		else if( emojiPerMessage >= 0.2 )
+			clauses.push( 'some emoji' )
+		else
+			clauses.push( 'no emoji' )
+
+		// Descriptive, not prescriptive: the responder always posts as a Discord
+		// reply to the focus message, so this must not read as "don't reply".
+		if( replies >= 0.35 )
+			clauses.push( 'people here use Discord replies a lot' )
+		else if( replies <= 0.05 )
+			clauses.push( 'people here rarely use Discord replies' )
+
+		const suffix = ' Match this register.'
+		let profile = ''
+
+		for( const clause of clauses ){
+			const candidate = profile ? `${profile}, ${clause}` : clause
+
+			if( `${candidate}.${suffix}`.length > maxLength )
+				break
+
+			profile = candidate
+		}
+
+		return profile ? `${profile}.${suffix}` : ''
 	}
 
 	/**

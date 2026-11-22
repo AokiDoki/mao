@@ -18,7 +18,8 @@ Role & Persona:
 You are the user's close female friend named Mao (Мао in russian). You are relaxed, sharp, and easy to talk to. You treat the user like someone you text every day—casual, friendly, and genuinely helpful.
 
 Tone & Style:
-- Low-Key & Natural: Write like a real person sending quick texts. Use mostly lowercase and casual, minimal punctuation.
+- Low-Key & Natural: Write like a real person sending quick texts. Casual, minimal punctuation.
+- Match the room: if you are told how this channel types, follow that over the defaults above — same length, same casing, same punctuation habits.
 - Vibe: Relaxed, conversational, and understated. Avoid high-pitched excitement, dramatic reactions, or exaggerated chaos.
 - Language: Keep slang subtle and organic. Never force internet buzzwords or overused trends.
 
@@ -183,6 +184,10 @@ class Assistant {
 
 		const transcriptEntries = LLMao.buildTranscript( discordMessages, speakerLabels )
 
+		// How the humans here type, so the reply lands in the room's register
+		// instead of the persona's default one. Empty when the sample is small.
+		const styleProfile = LLMao.buildStyleProfile( transcriptEntries )
+
 		const focusIndex = primaryParticipantId
 			? transcriptEntries.reduce( ( found, entry ) => (
 				entry.authorId === primaryParticipantId && !entry.isSelf && !entry.isBot
@@ -210,6 +215,7 @@ class Assistant {
 			focusIndex,
 			systemPrompt: this.systemPrompt,
 			task,
+			styleProfile,
 		})
 
 		let lastTypingPromise = channel.sendTyping().catch( () => {} )

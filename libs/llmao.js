@@ -5,7 +5,7 @@ const fs = require( 'fs' )
 const path = require( 'path' )
 const YAML = require( 'yaml' )
 const { Ollama } = require( 'ollama' )
-const { DB_PATH } = require( '@/constants/ai' )
+const { DB_PATH, MAX_FACTS_PER_USER, MAX_FACT_LENGTH, MAX_CHANNEL_SUMMARY_LENGTH } = require( '@/constants/ai' )
 const bakadb = require( '@/instances/bakadb' )
 const formatBytes = require( '@/utils/formatBytes' )
 
@@ -149,6 +149,123 @@ class LLMao {
 		return this.getOptions()
 	}
 
+	// --- Long-Term Memory ---
+
+	/**
+	 * The facts remembered about one person.
+	 * @param {string} userId
+	 * @returns {string[]}
+	 */
+	getUserFacts( userId ){
+		if( !userId )
+			return []
+
+		const record = bakadb.get( DB_PATH.MEMORY_USERS, userId )
+		return Array.isArray( record?.facts ) ? record.facts : []
+	}
+
+	/**
+	 * Adds facts to what is remembered about one person, dropping duplicates
+	 * and the oldest entries so the list stays small enough to put in a prompt.
+	 * @param {string} userId
+	 * @param {string[]} facts - already trimmed, each a phrase like "is a Rust dev"
+	 * @returns {string[]} the facts as stored
+	 */
+	addUserFacts( userId, facts ){
+		if( !userId || !Array.isArray( facts ) || !facts.length )
+			return this.getUserFacts( userId )
+
+		const existing = this.getUserFacts( userId )
+		const seen = new Set( existing.map( fact => fact.toLowerCase() ) )
+		const merged = [...existing]
+
+		for( const raw of facts ){
+			if( typeof raw !== 'string' )
+				continue
+
+			const fact = raw.trim().replace( /\s+/g, ' ' ).slice( 0, MAX_FACT_LENGTH )
+
+			if( !fact || seen.has( fact.toLowerCase() ) )
+				continue
+
+			seen.add( fact.toLowerCase() )
+			merged.push( fact )
+		}
+
+		const trimmed = merged.slice( -MAX_FACTS_PER_USER )
+
+		bakadb.set( DB_PATH.MEMORY_USERS, userId, {
+			facts: trimmed,
+			updatedAt: Date.now(),
+		})
+		bakadb.save()
+
+		return trimmed
+	}
+
+	/**
+	 * Everything remembered about the people in a transcript, as prompt text:
+	 * one line per speaker, using the same labels the model already sees.
+	 * @param {Map<string, string>} speakerLabels - authorId -> speaker label
+	 * @param {object[]} [entries] - from `buildTranscript`, to name only people present
+	 * @returns {string} empty when nothing is remembered
+	 */
+	formatMemoryContext( speakerLabels, entries = [] ){
+		const present = new Set( entries.map( entry => entry.authorId ) )
+		const lines = []
+
+		for( const [userId, label] of speakerLabels ){
+			// Only people in this conversation: remembering someone who is not
+			// here would waste prompt space and invite the model to bring them up.
+			if( present.size && !present.has( userId ) )
+				continue
+
+			const facts = this.getUserFacts( userId )
+
+			if( !facts.length )
+				continue
+
+			lines.push( `${label}: ${facts.join( '; ' )}` )
+		}
+
+		return lines.join( '\n' )
+	}
+
+	/**
+	 * The rolling summary of what was said in a channel before the window.
+	 * @param {string} channelId
+	 * @returns {{ summary: string, throughId: string|null, throughTimestamp: number|null }}
+	 */
+	getChannelMemory( channelId ){
+		const record = channelId ? bakadb.get( DB_PATH.MEMORY_CHANNELS, channelId ) : null
+
+		return {
+			summary: typeof record?.summary === 'string' ? record.summary : '',
+			throughId: record?.throughId ?? null,
+			throughTimestamp: record?.throughTimestamp ?? null,
+		}
+	}
+
+	/**
+	 * Stores a channel's rolling summary, remembering which message it reached
+	 * so the next pass summarizes only what is newer than that.
+	 * @param {string} channelId
+	 * @param {string} summary
+	 * @param {{ throughId?: string|null, throughTimestamp?: number|null }} [through]
+	 */
+	setChannelMemory( channelId, summary, through = {} ){
+		if( !channelId )
+			return
+
+		bakadb.set( DB_PATH.MEMORY_CHANNELS, channelId, {
+			summary: String( summary || '' ).slice( 0, MAX_CHANNEL_SUMMARY_LENGTH ),
+			throughId: through.throughId ?? null,
+			throughTimestamp: through.throughTimestamp ?? null,
+			updatedAt: Date.now(),
+		})
+		bakadb.save()
+	}
+
 	// --- Discord Messages Normalization ---
 
 	normalizeContent( content, message ){
@@ -236,6 +353,20 @@ class LLMao {
 	}
 
 	/**
+	 * A date the model can orient by: `Sun 22 Nov 2026`. Included alongside the
+	 * clock time because a bare `23:41` says nothing about whether it was
+	 * tonight or last week, and chat logs often span days.
+	 * @param {number} timestamp
+	 */
+	formatDate( timestamp ){
+		const date = new Date( timestamp )
+		const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+		const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+		return `${days[date.getDay()]} ${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`
+	}
+
+	/**
 	 * Stable `speaker_N` labels for every human author in the transcript.
 	 * Other bots get no label, so a label always points at a person.
 	 * @param {import('discord.js').Message[]} discordMessages
@@ -303,8 +434,10 @@ class LLMao {
 	 * One transcript line: `[7] 21:04:12 speaker_1 (aoki) → [5]: text`
 	 * @param {object} entry
 	 * @param {number|null} [focusIndex] - the entry under discussion, marked with `>>>`
-	 * @param {{ decorateSelf?: boolean }} [options] - `false` renders the assistant's
-	 *   own turns as bare text, so the model does not learn to imitate the prefix
+	 * @param {{ decorateSelf?: boolean, referenceTimestamp?: number }} [options] -
+	 *   `decorateSelf: false` renders the assistant's own turns as bare text, so the
+	 *   model does not learn to imitate the prefix; `referenceTimestamp` adds the
+	 *   date to any line from a different day than that moment
 	 */
 	formatTranscriptLine( entry, focusIndex = null, options = {} ){
 		const decorateSelf = options.decorateSelf ?? true
@@ -316,7 +449,7 @@ class LLMao {
 		if( entry.isSelf && !decorateSelf && entry.index !== focusIndex )
 			return entry.content
 
-		const time = this.formatTimestamp( entry.createdTimestamp )
+		const stamp = this.formatEntryTimestamp( entry.createdTimestamp, options.referenceTimestamp )
 
 		const author = entry.isSelf
 			? 'assistant (mao)'
@@ -326,19 +459,39 @@ class LLMao {
 
 		const reply = entry.replyToIndex != null ? ` → [${entry.replyToIndex}]` : ''
 
-		return `${marker}[${entry.index}] ${time} ${author}${reply}: ${entry.content}`
+		return `${marker}[${entry.index}] ${stamp} ${author}${reply}: ${entry.content}`
+	}
+
+	/**
+	 * `21:04:12` for same-day lines, `Sun 22 Nov 21:04:12` when the line is from
+	 * another day than the reference. Keeps every line short while making a
+	 * multi-day log readable.
+	 * @param {number} timestamp
+	 * @param {number} [referenceTimestamp]
+	 */
+	formatEntryTimestamp( timestamp, referenceTimestamp ){
+		const time = this.formatTimestamp( timestamp )
+
+		if( !referenceTimestamp )
+			return time
+
+		const sameDay = new Date( timestamp ).toDateString() === new Date( referenceTimestamp ).toDateString()
+
+		return sameDay ? time : `${this.formatDate( timestamp )} ${time}`
 	}
 
 	/**
 	 * The whole transcript as text, for the analysis stages.
 	 * @param {object[]} entries
-	 * @param {{ focusIndex?: number|null, decorateSelf?: boolean }} [options]
+	 * @param {{ focusIndex?: number|null, decorateSelf?: boolean, referenceTimestamp?: number }} [options]
 	 */
 	formatTranscript( entries, options = {} ){
 		const focusIndex = options.focusIndex ?? null
+		const referenceTimestamp = options.referenceTimestamp
+			?? ( focusIndex != null ? entries[focusIndex]?.createdTimestamp : entries.at( -1 )?.createdTimestamp )
 
 		return entries
-			.map( entry => this.formatTranscriptLine( entry, focusIndex, options ) )
+			.map( entry => this.formatTranscriptLine( entry, focusIndex, { ...options, referenceTimestamp } ) )
 			.join( '\n' )
 	}
 
@@ -452,6 +605,82 @@ class LLMao {
 	}
 
 	/**
+	 * `true` when `text` says nothing but emoji and whitespace — the kind of
+	 * message a person acknowledges with a reaction rather than words.
+	 * @param {string} text
+	 */
+	isBareEmoji( text ){
+		if( typeof text !== 'string' )
+			return false
+
+		const trimmed = text.trim()
+
+		if( !trimmed )
+			return false
+
+		// Something that is only digits (a score, a time, a year) is not an
+		// emoji, so require an actual pictograph, flag or custom emoji first.
+		// Keycaps count too: the digits they are built from carry a U+20E3.
+		if( !/\p{Extended_Pictographic}|\p{Regional_Indicator}|:[a-z][a-z0-9_+-]*:|\u20E3/iu.test( trimmed ) )
+			return false
+
+		// Strip the pieces emoji are built from, without the `v`-flag `RGI_Emoji`
+		// set: pictographs, flags, skin-tone modifiers, variation selectors, ZWJ
+		// and keycaps. Digits are deliberately *not* stripped, so "👍 2" is text.
+		const stripped = trimmed
+			.replace( /\p{Extended_Pictographic}/gu, '' )
+			.replace( /\p{Regional_Indicator}/gu, '' )
+			.replace( /[\u{1F3FB}-\u{1F3FF}\uFE0F\u200D]/gu, '' )
+			.replace( /[0-9#*]\uFE0F?\u20E3/gu, '' )
+			.replace( /:[a-z][a-z0-9_+-]*:/gi, '' )
+
+		return stripped.trim().length === 0
+	}
+
+	/**
+	 * Whether a human other than the assistant already answered `focusEntry`
+	 * shortly after it was sent, which makes a reply from Mao redundant.
+	 * @param {object[]} entries - from `buildTranscript`
+	 * @param {number} focusIndex
+	 * @param {{ window?: number }} [options]
+	 * @returns {boolean}
+	 */
+	hasCompetingReply( entries, focusIndex, options = {} ){
+		const window = options.window ?? 15e3
+		const focus = entries[focusIndex]
+
+		if( !focus )
+			return false
+
+		return entries.some( entry => (
+			!entry.isSelf
+			&& !entry.isBot
+			&& entry.index !== focusIndex
+			&& entry.replyToId === focus.id
+			&& entry.createdTimestamp - focus.createdTimestamp <= window
+		) )
+	}
+
+	/**
+	 * How many messages the assistant sent in a row at the end of the
+	 * transcript. Used to make Mao yield the floor instead of monologuing.
+	 * @param {object[]} entries - from `buildTranscript`
+	 * @returns {number}
+	 */
+	countTrailingSelfMessages( entries ){
+		let count = 0
+
+		for( let i = entries.length - 1; i >= 0; i-- ){
+			if( !entries[i].isSelf )
+				break
+
+			count++
+		}
+
+		return count
+	}
+
+	/**
 	 * Removes transcript furniture the model may have copied into its own
 	 * reply: a leading `[29] 11:44:42 speaker_1 (aoki) → [27]:` prefix,
 	 * a stray `>>>`, or a leading `assistant (mao):`.
@@ -465,11 +694,12 @@ class LLMao {
 
 		return text
 			.replace( /^\s*>>>\s*/g, '' )
-			// "[29] 11:44:42 assistant (mao) → [27]: "
-			.replace( /^\s*\[\d+\]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[^\n:]{0,80}?:\s*/g, '' )
+			// "[29] 11:44:42 assistant (mao) → [27]: " and the dated form
+			// "[29] Sat 21 Nov 23:40:00 speaker_1 (aoki) → [27]: "
+			.replace( /^\s*\[\d+\]\s*(?:\w{3}\s+\d{1,2}\s+\w{3}\s+\d{4}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*[^\n:]{0,80}?:\s*/g, '' )
 			// bare "[29] " or "11:44:42 assistant (mao): "
 			.replace( /^\s*\[\d+\]\s*/g, '' )
-			.replace( /^\s*\d{1,2}:\d{2}(?::\d{2})?\s+[^\n:]{0,80}?:\s*/g, '' )
+			.replace( /^\s*(?:\w{3}\s+\d{1,2}\s+\w{3}\s+\d{4}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s+[^\n:]{0,80}?:\s*/g, '' )
 			// leading "assistant (mao): "
 			.replace( /^\s*assistant\s*\(\s*mao\s*\)\s*:\s*/gi, '' )
 			.trim()
@@ -588,8 +818,8 @@ class LLMao {
 			messages.push({
 				role: 'system',
 				content: [
-					`It is now ${this.formatTimestamp( time )} in this chat.`,
-					'Below is the recent conversation, oldest first. Lines you see that start with `[number] time name:` are other people\'s messages; `→ [n]` marks a reply. Your own messages appear as plain text.',
+					`It is now ${this.formatTimestamp( time )} on ${this.formatDate( time )} in this chat.`,
+					'Below is the recent conversation, oldest first. Lines you see that start with `[number] time name:` are other people\'s messages; `→ [n]` marks a reply. Your own messages appear as plain text. A line that carries a date instead of just a clock time is from an earlier day.',
 					'Never write message numbers, timestamps, speaker labels or the `>>>` marker in your replies. Those are only for you to read. Write only the words you would actually send.',
 				].join( ' ' ),
 			})
@@ -601,7 +831,10 @@ class LLMao {
 				role: entry.isSelf ? 'assistant' : 'user',
 				// The assistant's own turns are bare text: whatever it sees on its
 				// own messages is what it will reproduce in the next reply.
-				content: this.formatTranscriptLine( entry, isFocus ? focusIndex : null, { decorateSelf: false } ),
+				content: this.formatTranscriptLine( entry, isFocus ? focusIndex : null, {
+					decorateSelf: false,
+					referenceTimestamp: time,
+				}),
 			})
 		}
 

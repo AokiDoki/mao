@@ -22,7 +22,11 @@ module.exports = {
 			WATCH_DURATION,
 			DB_PATH,
 		} = require( '@/constants/ai' )
-		const MESSAGE_LOG_LIMIT = 30
+		// The window the model reads. Anything fetched beyond it is older context
+		// that the summarizer compresses, so a fetch of just the window would
+		// leave the summary with nothing to do and old context silently dropped.
+		const CONTEXT_WINDOW = 30
+		const HISTORY_FETCH_LIMIT = 100
 		const ADDRESSING_WINDOW = 3
 
 		let isEnabled = false
@@ -82,13 +86,17 @@ module.exports = {
 			if( !isEnabled || !channel?.messages?.fetch )
 				return
 
-			const fetchedMessages = await channel.messages.fetch({ limit: MESSAGE_LOG_LIMIT })
+			const fetchedMessages = await channel.messages.fetch({ limit: HISTORY_FETCH_LIMIT })
 			if( !isEnabled )
 				return
 
-			const discordMessages = [...fetchedMessages.values()]
+			const allMessages = [...fetchedMessages.values()]
 				.filter( message => !message.deleted )
 				.sort( ( a, b ) => a.createdTimestamp - b.createdTimestamp )
+
+			// The judge and the responder only see the window; the extra history
+			// above it exists for the channel summary.
+			const discordMessages = allMessages.slice( -CONTEXT_WINDOW )
 
 			const latestUserMessage = [...discordMessages]
 				.reverse()
@@ -103,11 +111,12 @@ module.exports = {
 			if( !modelData || !isEnabled )
 				return
 
-			// Speaker labels are built once here and passed down, so the analysis
-			// stages and the responder always agree on who speaker_N is.
-			const speakerLabels = LLMao.buildSpeakerLabels( discordMessages )
+			// Speaker labels are built once from the full fetch and passed down,
+			// so the judge, the responder and the summarizer always agree on who
+			// speaker_N is — including for messages older than the window.
+			const speakerLabels = LLMao.buildSpeakerLabels( allMessages )
 
-			const { chatLog, focusIndex } = assistant.buildAnalysisTranscript( discordMessages, speakerLabels )
+			const { chatLog, focusIndex, focusIsBareEmoji } = assistant.buildAnalysisTranscript( discordMessages, speakerLabels )
 
 			// Only the most recent messages count as addressing the assistant,
 			// so an old ping does not bias every later evaluation.
@@ -122,6 +131,7 @@ module.exports = {
 			const decision = await assistant.evaluateIntervention({
 				chatLog,
 				focusIndex,
+				focusIsBareEmoji,
 				explicitlyAddressed,
 				model,
 				channelId: channel.id,
@@ -143,6 +153,9 @@ module.exports = {
 				decision,
 				speakerLabels,
 				discordMessages,
+				// Older messages, so the summarizer can fold in what the window
+				// no longer holds.
+				historyMessages: allMessages,
 				checkActive: () => isEnabled,
 				model,
 			})
@@ -183,6 +196,8 @@ module.exports = {
 				channel: msg.channel,
 				hasBeenPinged,
 			}, delay )
+
+			return true
 		})
 	},
 }

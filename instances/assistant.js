@@ -12,7 +12,13 @@ const {
 	INTERVENTION_RESPONSE_MODES,
 	INTERVENTION_DECISION_SCHEMA,
 	MEMORY_EXTRACTION_SCHEMA,
+	MEMORY_CURATION_SCHEMA,
+	MEMORY_FACT_SCHEMA,
 	CHANNEL_SUMMARY_SCHEMA,
+	MEMORY_NOTICE,
+	MEMORY_NOTICE_SCHEMA,
+	MAX_FACT_LENGTH,
+	MAX_MEMORY_NOTICE_LENGTH,
 	REACTION_FALLBACK_BY_VIBE,
 	COMPETING_REPLY_WINDOW,
 	MAX_CONSECUTIVE_SELF_MESSAGES,
@@ -24,6 +30,32 @@ Extract at most two durable facts about the people in it — things that stay tr
 Good facts: "is a Rust developer", "is learning Japanese", "has a cat named Miso", "works night shifts", "lives in Tel Aviv", "is studying for a maths exam in June".
 Not facts: what someone is doing right now, moods, opinions about the conversation, anything about the assistant, anything a person said about someone else, or anything you would have to guess. An in-joke, a greeting, a question and a reaction are not facts.
 Write each fact as a short phrase that follows the person's name, with no name in it: "is a Rust developer", not "Aoki is a Rust developer". Use the bare speaker label from the transcript. When there is nothing durable, return an empty facts array — that is the normal case.
+Return only the requested JSON object.
+`.trim()
+
+const MEMORY_NOTICE_PROMPT = `
+You word the one line a chat assistant named Mao puts at the top of her reply after she remembers something about the person she is talking to.
+You get the fact as stored — a short phrase that follows a name, like "is a nurse" — and a status: "saved" for something just stored, "already known" for something she had before.
+Answer with one casual line that starts with ✅, in the second person, the way a friend says "got it": "is a nurse" → "✅ got it, you're a nurse"; "has a cat named Miso" → "✅ noted, you have a cat named Miso". For "already known", word it as having had it before: "✅ already had that, you're a nurse".
+Keep most of the fact's own words, stay under 100 characters, and add nothing it does not say. Never add a greeting, another emoji, a question or a name.
+Return only the requested JSON object.
+`.trim()
+
+const MEMORY_FACT_PROMPT = `
+You tidy up one fact someone asked a chat assistant to remember, before it is stored for good.
+You get the fact as it was given, and usually the message the person actually wrote. Often the fact is already a phrase that follows a person's name ("is a nurse", "has a cat named Miso", "works night shifts"). Sometimes it is only a bare word or a fragment ("TypeScript", "nurse", "the gym on Tuesdays"), which says nothing a week later — "TypeScript" what?
+The message is where that answer usually is, because the fragment lost the words around it: "remember TypeScript as a preferred language" arrives as "TypeScript", and becomes "prefers TypeScript"; "note that I do the gym on Tuesdays" arrives as "the gym on Tuesdays", and becomes "goes to the gym on Tuesdays". Read the message for the meaning the fragment dropped, and use its own words for it.
+Rewrite whatever you get as one short phrase that follows the person's name and says what the bare word or fragment means for them: "TypeScript" → "prefers TypeScript"; "TypeScript as a preferred language" → "prefers TypeScript"; "nurse" → "is a nurse"; "the gym on Tuesdays" → "goes to the gym on Tuesdays".
+Begin with a verb that fits: is, has, works, lives, speaks, prefers, likes, uses, plays, studies, goes. Keep the person's own words and every detail they gave. Never add a name, never invent a detail they did not give. The phrase follows a name, so never write it in the first person ("I prefer TypeScript", "my language is TypeScript") and never as something about the assistant ("you prefer TypeScript").
+If what you get is already a phrase of that shape, return it unchanged.
+Keep it under 100 characters. Return only the requested JSON object.
+`.trim()
+
+const MEMORY_CURATION_PROMPT = `
+You keep the long-term memory of a chat assistant tidy. You receive the facts remembered about one person, one per line, oldest first.
+Each line is a short phrase that follows the person's name, like "is into gaming".
+Merge lines that say the same thing into one line, and drop a line that another line already covers. Many facts were written in separate conversations, so the same interest comes back in different words: "is interested in computer science", "is into computer science" and "is knowledgeable about computer science" are one fact, not three.
+Keep the wording that says the most, and keep it as a phrase that follows the name. Do not reword a fact that is already distinct, do not invent anything, and do not add a name. Return every surviving fact exactly once, and never return an empty list.
 Return only the requested JSON object.
 `.trim()
 
@@ -65,6 +97,7 @@ Pay attention to who is answering whom. If someone else already answered the mar
 People do not write a sentence for every message. When the marked message is only an emoji or a reaction-sized remark, a reaction is the natural response: set responseMode to 'react' and put exactly one emoji character in reactionEmoji. Use responseMode 'text' when words actually add something — an answer, a question, a joke, a correction. A reaction must never be used to dodge a question asked directly to the assistant.
 reactionEmoji is the only field that carries the reaction, so always fill it with the single emoji you would react with, even when you choose 'text' (it is ignored then). Never choose 'react' with an empty reactionEmoji, and never put the emoji in responseGuidance or anywhere else. Use a plain unicode emoji such as 👍 😄 👀 ❤️ 💚 👌 😂 🔥 — never a custom server emoji like :name:.
 Decide if the assistant should keep watching this channel for further interaction (set shouldWatch to true if the ongoing conversation is still relevant or likely to involve the assistant; set to false if the topic moved on and participants are talking about something completely unrelated or the conversation concluded).
+Sometimes someone explicitly asks the assistant to remember something: "remember that I'm a nurse", "don't forget I have a cat called Miso", "note that my exam is in June", "remember that yara is a nurse". Fill memoryRequest for every such request: requested true, fact the short phrase that follows a person's name and holds no name ("is a nurse", not "I'm a nurse"), and speaker the bare label of the person the fact is about, exactly as that label appears in the transcript. Keep every word of the request that carries meaning: when the request names a label ("remember TypeScript as a preferred language"), the fact is "prefers TypeScript", not "TypeScript", because the bare noun alone says nothing about what it means for that person. A fact may only ever be tied to the person who asked for it, so when the request is about somebody else, still name that other person: the assistant refuses those itself and says so in its reply. A question about memory, or a fact stated in passing that nobody asked to keep, is not a request: requested false, empty fact and speaker. A request to remember always calls for an answer, so set shouldRespond true when requested is true.
 Summarize the current goal and state briefly, identify relevant speaker labels, choose a vibe, and give concise generation guidance. Write each entry of keyParticipants as the bare label, exactly as it appears in the transcript (e.g. \`speaker_1\`), with nothing after it. Order keyParticipants by relevance, placing the person the assistant should directly address first. If explicitly addressed to the assistant, normally respond. Choose only one of these vibes: ${INTERVENTION_VIBES.join(', ')}. Choose responseMode from: ${INTERVENTION_RESPONSE_MODES.join(', ')}.
 Return only the requested JSON object.
 `.trim()
@@ -177,6 +210,7 @@ class Assistant {
 			&& Array.isArray( decision.keyParticipants )
 			&& INTERVENTION_VIBES.includes( decision.vibe )
 			&& typeof decision.responseGuidance === 'string'
+			&& ( decision.memoryRequest == null || typeof decision.memoryRequest === 'object' )
 
 		if( !isValidDecision ){
 			console.warn( '[AI] Intervention judge returned an invalid decision; staying silent.' )
@@ -199,6 +233,15 @@ class Assistant {
 				decision.reactionEmoji = this.resolveReactionEmoji( decision )
 				console.warn( `[AI] Intervention judge asked for a reaction without a usable emoji; using ${decision.reactionEmoji}.` )
 			}
+		}
+
+		// A request to remember something always needs words, whatever mode the
+		// judge picked, so it is promoted here rather than in `respond`. It also
+		// forces a reply: `services/ai-chat` skips `respond` when `shouldRespond`
+		// is false, and the save happens inside it.
+		if( this.normalizeMemoryRequest( decision ) ){
+			decision.responseMode = 'text'
+			decision.shouldRespond = true
 		}
 
 		return decision
@@ -321,8 +364,10 @@ class Assistant {
 				stream: false,
 				format: MEMORY_EXTRACTION_SCHEMA,
 				// Cold and cheap: this must not invent anything, and it runs in
-				// the background where latency is invisible.
-				options: { temperature: 0, num_predict: 512 },
+				// the background where latency is invisible. The budget is
+				// generous because `think: 'low'` spends tokens on reasoning
+				// before the JSON, and a truncated answer stores nothing.
+				options: { temperature: 0, num_predict: 2048 },
 			})
 
 			if( response.done_reason === 'length' )
@@ -360,17 +405,457 @@ class Assistant {
 		const stored = []
 
 		for( const [userId, userFacts] of byUserId ){
+			const before = LLMao.getUserFacts( userId )
 			const merged = LLMao.addUserFacts( userId, userFacts )
+
+			// Nothing new was stored, so nothing new can duplicate anything:
+			// skip the curation request rather than pay for it on every pass.
+			const unchanged = merged.length === before.length
+				&& merged.every( ( fact, index ) => fact === before[index] )
+
+			const curated = unchanged
+				? merged
+				: await this.curateMemory({ userId, model, channelId })
 
 			for( const fact of userFacts ){
 				if( !stored.includes( fact ) )
 					stored.push( fact )
 			}
 
-			console.log( `${logPrefix} Remembered about ${speakerLabels.get( userId )}: ${userFacts.join( '; ' )} (${merged.length} total)` )
+			console.log( `${logPrefix} Remembered about ${speakerLabels.get( userId )}: ${userFacts.join( '; ' )} (${merged.length} stored, ${curated.length} after merging)` )
 		}
 
 		return stored
+	}
+
+	/**
+	 * Tidies one person's remembered facts by merging the near-duplicates the
+	 * memory writer keeps producing in separate conversations ("is interested
+	 * in gaming" next to "is into gaming"). A model decides what is the same
+	 * fact, because comparing the strings cannot: two lines can say one thing
+	 * in different words, and two similar-looking lines can say different
+	 * things.
+	 *
+	 * Best-effort: every failure leaves the list exactly as it was, because a
+	 * half-written or emptied memory is worse than a slightly redundant one.
+	 *
+	 * @param {object} params
+	 * @param {string} params.userId
+	 * @param {string} [params.model]
+	 * @param {string} [params.channelId] - for logging only
+	 * @returns {Promise<string[]>} the facts as stored afterwards
+	 */
+	async curateMemory({ userId, model, channelId }){
+		const facts = LLMao.getUserFacts( userId )
+
+		// Two facts cannot duplicate each other in any way worth a request,
+		// and most people never hold more than that.
+		if( !userId || facts.length < 3 )
+			return facts
+
+		const logPrefix = channelId ? `[AI][${channelId}]` : '[AI]'
+
+		let parsed
+
+		try {
+			const response = await LLMao.chat({
+				model: model || LLMao.getDefaultModel(),
+				// Same reasoning budget as the extraction that just ran: telling
+				// "gaming" from "games" is a judgement, not a rewrite.
+				think: 'low',
+				messages: [
+					{ role: 'system', content: MEMORY_CURATION_PROMPT },
+					{ role: 'user', content: `Facts, oldest first:\n${facts.join( '\n' )}` },
+				],
+				stream: false,
+				format: MEMORY_CURATION_SCHEMA,
+				options: { temperature: 0, num_predict: 2048 },
+			})
+
+			if( response.done_reason === 'length' )
+				throw new Error( 'Memory curation was truncated at the token limit.' )
+
+			parsed = JSON.parse( response.message.content )
+		} catch( error ){
+			console.warn( `${logPrefix} Memory curation failed; facts left as they were:`, error )
+			return facts
+		}
+
+		// Validated here rather than trusted: the list replaces the stored one,
+		// so junk in it would be junk in the prompt forever. `replaceUserFacts`
+		// drops a line that repeats a pinned fact, since a pinned fact is
+		// someone's explicit request and must not be stored twice.
+		const seen = new Set()
+		const curated = []
+
+		for( const item of Array.isArray( parsed?.facts ) ? parsed.facts : [] ){
+			const fact = LLMao.normalizeFact( item?.fact )
+
+			if( fact.length < 3 )
+				continue
+
+			const key = fact.toLowerCase()
+
+			if( seen.has( key ) )
+				continue
+
+			seen.add( key )
+			curated.push( fact )
+		}
+
+		// A merge that loses more than half the list is not a merge: the model
+		// either dropped facts or answered about something else. Keeping the
+		// list as it was is the safer failure.
+		if( !curated.length || curated.length * 2 < facts.length ){
+			console.warn( `${logPrefix} Memory curation returned ${curated.length} of ${facts.length} facts; keeping the list as it was.` )
+			return facts
+		}
+
+		if( curated.length === facts.length && curated.every( ( fact, i ) => fact === facts[i] ) )
+			return facts
+
+		const stored = LLMao.replaceUserFacts( userId, curated )
+
+		console.log( `${logPrefix} Merged ${facts.length} remembered facts into ${stored.length}: ${stored.join( '; ' )}` )
+
+		return stored
+	}
+
+	/**
+	 * A `memoryRequest` that carries usable text, or `null` when the judge
+	 * asked for nothing. `speaker` is `''` when the judge named nobody, which
+	 * `applyMemoryRequest` refuses rather than guessing at.
+	 * @param {object} decision
+	 * @returns {{ speaker: string, fact: string }|null}
+	 */
+	normalizeMemoryRequest( decision ){
+		const request = decision?.memoryRequest
+
+		if( !request || request.requested !== true )
+			return null
+
+		const speaker = typeof request.speaker === 'string' ? request.speaker.trim() : ''
+		const fact = LLMao.normalizeFact( request.fact )
+
+		if( !fact || fact.length < 3 )
+			return null
+
+		return { speaker, fact }
+	}
+
+	/**
+	 * Saves a fact the user explicitly asked to be remembered, and says in one
+	 * line what happened so the reply can open with it.
+	 *
+	 * The fact is tied to whoever sent the message that asked — the newest
+	 * human message in the transcript — never to whatever label the judge
+	 * wrote. A request can only ever store something about the person asking,
+	 * so anything else is refused rather than guessed at.
+	 *
+	 * @param {object} params
+	 * @param {object} params.decision
+	 * @param {object[]} params.entries - transcript from `buildTranscript`
+	 * @param {Map<string, string>} params.speakerLabels
+	 * @param {string} [params.channelId] - for logging only
+	 * @param {string} [params.model]
+	 * @returns {Promise<{ notice: string, fact: string|null }>} `notice` is
+	 *   empty when there was no request
+	 */
+	async applyMemoryRequest({ decision, entries = [], speakerLabels = new Map(), channelId, model }){
+		const request = this.normalizeMemoryRequest( decision )
+
+		if( !request )
+			return { notice: '', fact: null }
+
+		const logPrefix = channelId ? `[AI][${channelId}]` : '[AI]'
+
+		// The message that asked. Deliberately not `focusIndex` from `respond`:
+		// that one follows `keyParticipants`, which can point at an older
+		// message, and the fact would then be filed under the wrong person.
+		const latestHuman = [...entries].reverse().find( entry => !entry.isSelf && !entry.isBot )
+
+		if( !latestHuman ){
+			console.warn( `${logPrefix} Memory request without a human message; refusing.` )
+			return { notice: MEMORY_NOTICE.NO_OWNER, fact: null }
+		}
+
+		const requesterId = latestHuman.authorId
+		const requesterLabel = speakerLabels.get( requesterId ) ?? latestHuman.speaker ?? null
+
+		// The judge asked for a fact but did not say who it is about. Guessing
+		// the asker would be exactly the guess this whole path exists to
+		// avoid, so it is refused instead.
+		if( !request.speaker ){
+			console.warn( `${logPrefix} Memory request from ${requesterLabel || requesterId} named no one; refusing.` )
+			return { notice: MEMORY_NOTICE.NO_SPEAKER, fact: null }
+		}
+
+		const namedLabel = this.resolveSpeakerLabel( request.speaker, speakerLabels )
+		const namedId = namedLabel
+			? [...speakerLabels].find( ([, label]) => label === namedLabel )?.[0]
+			: null
+
+		// The judge named someone other than the person who asked — or named
+		// nobody this transcript knows. Either way there is no one to tie the
+		// fact to that is also the requester, so it is refused.
+		if( namedId !== requesterId ){
+			console.warn( `${logPrefix} Memory request from ${requesterLabel || requesterId} named ${request.speaker}; refusing.` )
+			return { notice: MEMORY_NOTICE.DIFFERENT_USER, fact: null }
+		}
+
+		// A request often arrives as a bare word ("remember TypeScript"), which
+		// says nothing a week later, so it is written as a real phrase before
+		// it is stored. The message that asked is given along with it: the
+		// judge reduces the request to a fragment, so the words that make it
+		// mean something ("as a preferred language") are only there. If the
+		// rewrite cannot be done, the fact is stored as asked: losing it would
+		// be worse than storing it short.
+		const fact = await this.phraseFact({
+			fact: request.fact,
+			message: latestHuman.text || latestHuman.content || '',
+			model,
+		})
+
+		// A fact pinned before this wording existed ("TypeScript") is upgraded
+		// in place rather than left beside its new wording: the two are one
+		// fact, and curation never touches the pinned list, so the short line
+		// would otherwise sit there forever. A `duplicate` here means the new
+		// wording was already pinned, so this was a repeat, not a new save.
+		if( fact !== request.fact ){
+			const { changed, duplicate } = LLMao.replacePinnedFact( requesterId, request.fact, fact )
+
+			if( changed ){
+				if( duplicate )
+					return { notice: await this.phraseNotice({ fact, saved: false, model }), fact: null }
+
+				console.log( `${logPrefix} Reworded a pinned fact about ${requesterLabel || requesterId}: ${request.fact} -> ${fact}` )
+
+				return { notice: await this.phraseNotice({ fact, saved: true, model }), fact }
+			}
+		}
+
+		const { stored } = LLMao.addPinnedFact( requesterId, fact )
+
+		// A fragment pinned earlier ("TypeScript") is the same fact as the
+		// phrase just stored ("prefers TypeScript"), but the request reached
+		// it by a different wording, so `replacePinnedFact` above could not
+		// match it. Left alone it would sit beside the phrase forever: the
+		// pinned list is never curated.
+		if( LLMao.dropSupersededPinnedFact( requesterId, fact ).removed )
+			console.log( `${logPrefix} Dropped a shorter pinned wording now covered by: ${fact}` )
+
+		if( !stored )
+			return {
+				notice: await this.phraseNotice({ fact, saved: false, model }),
+				fact: null,
+			}
+
+		console.log( `${logPrefix} Remembered on request about ${requesterLabel || requesterId}: ${stored}` )
+
+		return { notice: await this.phraseNotice({ fact: stored, saved: true, model }), fact: stored }
+	}
+
+	/**
+	 * The fact as it should be stored: a phrase that follows a person's name,
+	 * so a request that arrives as a bare word ("TypeScript") is kept as the
+	 * fact it means ("prefers TypeScript"). Everything stored is read back
+	 * later with no memory of the conversation it came from, which is why a
+	 * noun on its own is useless there.
+	 *
+	 * Phrasing off is cheap but the fallback is the plain fact: a request
+	 * someone made must never be lost because the rewrite failed.
+	 *
+	 * @param {object} params
+	 * @param {string} params.fact - already normalized
+	 * @param {string} [params.message] - the text that asked, for the words the
+	 *   fact lost when the judge reduced it to a fragment
+	 * @param {string} [params.model]
+	 * @returns {Promise<string>}
+	 */
+	async phraseFact({ fact, message = '', model }){
+		// The request itself is one short sentence. A long message around it
+		// is not worth the prompt, so only its start is given.
+		const asking = typeof message === 'string' ? message.trim().slice( 0, 300 ) : ''
+
+		try {
+			const response = await LLMao.chat({
+				model: model || LLMao.getDefaultModel(),
+				think: false,
+				messages: [
+					{ role: 'system', content: MEMORY_FACT_PROMPT },
+					{
+						role: 'user',
+						content: [
+							`Fact as given: ${fact}`,
+							// The judge reduces the request to a fragment, so the
+							// words around it are only in the message. Given back
+							// to the phraser, they restore what the fragment lost.
+							asking ? `Message the person wrote: ${asking}` : null,
+						].filter( line => line !== null ).join( '\n' ),
+					},
+				],
+				stream: false,
+				format: MEMORY_FACT_SCHEMA,
+				options: { temperature: 0, num_predict: 96 },
+			})
+
+			if( response.done_reason === 'length' )
+				throw new Error( 'Fact phrasing was truncated at the token limit.' )
+
+			const phrased = LLMao.normalizeFact( JSON.parse( response.message.content )?.fact )
+
+			if( !this.isUsableFact( phrased, fact ) )
+				throw new Error( `Unusable fact: ${JSON.stringify( phrased )}` )
+
+			return phrased
+		} catch( error ){
+			console.warn( '[AI] Fact phrasing failed; storing it as it was given:', error )
+			return fact
+		}
+	}
+
+	/**
+	 * Whether a rewritten fact may replace the one that was given: a real
+	 * phrase rather than a bare word, short enough to sit in a prompt, in the
+	 * shape stored facts take (a verb first, no "I" or "you"), and still
+	 * recognisably about what was asked for. A rewrite that drops the one word
+	 * the fact was about ("TypeScript" → "prefers coding") is a different
+	 * fact, so it is refused.
+	 *
+	 * @param {string} phrased
+	 * @param {string} original
+	 * @returns {boolean}
+	 */
+	isUsableFact( phrased, original ){
+		if( typeof phrased !== 'string' || !phrased )
+			return false
+
+		if( phrased.length > MAX_FACT_LENGTH )
+			return false
+
+		// The whole point is a phrase, so a single word is not an improvement
+		// on what was given.
+		if( !/\s/.test( phrased ) )
+			return false
+
+		// Stored facts follow a name ("aoki is a nurse"), so a rewrite in the
+		// second person ("you prefer TypeScript") would read as "aoki you
+		// prefer TypeScript" everywhere it is shown. The first person is just
+		// as wrong the other way round: "Aoki I prefer TypeScript" is not a
+		// fact about anyone, and a request often arrives as "I'm a nurse".
+		if( /^(?:you|your|you're|you are|i|i'm|im|i am|i've|my|me)\b/i.test( phrased ) )
+			return false
+
+		// A phrase that starts with the bare subject ("TypeScript is
+		// preferred") puts a noun where the verb belongs, so it would read as
+		// "aoki TypeScript is preferred". A phrase that starts with the verb
+		// itself ("is a nurse") is exactly the shape wanted.
+		if( /^\S+\s+(?:is|are|was|were)\s/i.test( phrased ) )
+			return false
+
+		const lower = phrased.toLowerCase()
+
+		// The subject of the request has to survive, or it is a different fact.
+		// A bare noun was the whole fact, so it is required verbatim; in a
+		// longer fact the distinctive words are enough.
+		const originalWords = [...new Set( original.toLowerCase().match( /\p{L}{3,}/gu ) || [] )]
+
+		if( originalWords.length <= 1 )
+			return lower.includes( original.toLowerCase() )
+
+		return originalWords.some( word => lower.includes( word ) )
+	}
+
+	/**
+	 * The notice line, worded so a stored phrase reads as a sentence. The
+	 * template is only the fallback: the model call is a cheap one with
+	 * thinking off, and anything unusable it returns is discarded rather than
+	 * shown.
+	 * @param {object} params
+	 * @param {string} params.fact
+	 * @param {boolean} params.saved - false when the fact was already known
+	 * @param {string} [params.model]
+	 * @returns {Promise<string>}
+	 */
+	async phraseNotice({ fact, saved, model }){
+		const fallback = this.fillNotice( saved ? MEMORY_NOTICE.SAVED : MEMORY_NOTICE.ALREADY, fact )
+
+		try {
+			const response = await LLMao.chat({
+				model: model || LLMao.getDefaultModel(),
+				// Thinking off: this is a wording job, and a line that arrives
+				// late is worse than the plain template.
+				think: false,
+				messages: [
+					{ role: 'system', content: MEMORY_NOTICE_PROMPT },
+					{ role: 'user', content: `Fact: ${fact}\nStatus: ${saved ? 'saved' : 'already known'}` },
+				],
+				stream: false,
+				format: MEMORY_NOTICE_SCHEMA,
+				options: { temperature: 0.3, num_predict: 96 },
+			})
+
+			if( response.done_reason === 'length' )
+				throw new Error( 'Notice phrasing was truncated at the token limit.' )
+
+			const notice = JSON.parse( response.message.content )?.notice
+
+			if( !this.isUsableNotice( notice, fact ) )
+				throw new Error( `Unusable notice: ${JSON.stringify( notice )}` )
+
+			return notice.trim()
+		} catch( error ){
+			console.warn( '[AI] Notice phrasing failed; using the plain line:', error )
+			return fallback
+		}
+	}
+
+	/**
+	 * Whether a phrased notice may be shown: one line, short, marked with the
+	 * ✅ of a successful save, and still about the fact it was given.
+	 * @param {string} notice
+	 * @param {string} fact
+	 * @returns {boolean}
+	 */
+	isUsableNotice( notice, fact ){
+		if( typeof notice !== 'string' )
+			return false
+
+		const trimmed = notice.trim()
+
+		if( !trimmed || trimmed.length > MAX_MEMORY_NOTICE_LENGTH )
+			return false
+
+		// One line only: a model that answers with a paragraph would push the
+		// actual reply off the top of the message.
+		if( /[\r\n]/.test( trimmed ) )
+			return false
+
+		if( !trimmed.startsWith( '✅' ) )
+			return false
+
+		// The point of the call is to reword the fact, not to replace it, so
+		// most of its own words have to survive. Half is enough for a natural
+		// rephrasing ("has a cat named Miso" → "you have a cat called Miso").
+		const lower = trimmed.toLowerCase()
+		const factWords = [...new Set( fact.toLowerCase().match( /\p{L}{3,}/gu ) || [] )]
+
+		if( !factWords.length )
+			return lower.includes( fact.toLowerCase() )
+
+		return factWords.filter( word => lower.includes( word ) ).length * 2 >= factWords.length
+	}
+
+	/**
+	 * A notice template with the fact in it. The fact goes in through a
+	 * replacer function, so a `$&` or `$'` inside it is inserted literally
+	 * instead of being read as a replacement pattern.
+	 * @param {string} template
+	 * @param {string} fact
+	 * @returns {string}
+	 */
+	fillNotice( template, fact ){
+		return template.replace( '%s', () => fact )
 	}
 
 	/**
@@ -522,10 +1007,24 @@ class Assistant {
 			? discordMessages[focusIndex] ?? null
 			: null
 
+		// The save happens before anything can end the turn silently, so a
+		// request is never lost because the assistant decided to stay quiet.
+		// Its outcome becomes the first line of the reply: "✅ noted: …", a
+		// refusal, or nothing when no request was made.
+		const { notice: memoryNotice } = await this.applyMemoryRequest({
+			decision,
+			entries: transcriptEntries,
+			speakerLabels,
+			channelId: channel.id,
+			model,
+		})
+
 		// Two cheap guards that make silence look deliberate rather than slow.
 		// Each one leaves the conversation alone instead of posting something
-		// that would read as redundant or over-eager.
-		if( focusIndex != null ){
+		// that would read as redundant or over-eager. Someone who explicitly
+		// asked to be remembered gets an answer regardless: the request is
+		// theirs, and it was already acted on above.
+		if( focusIndex != null && !memoryNotice ){
 			if( LLMao.hasCompetingReply( transcriptEntries, focusIndex, { window: COMPETING_REPLY_WINDOW } ) ){
 				console.log( `[AI][${channel.id}] Someone already answered the focus message; staying quiet.` )
 				return
@@ -542,7 +1041,10 @@ class Assistant {
 		// A reaction is the whole response: no generation, no typing indicator.
 		let reactionFailed = false
 
-		if( decision.responseMode === 'react' ){
+		// Someone who asked to be remembered needs to be told what happened, so
+		// a reaction cannot be the answer to a memory request. The save has
+		// already answered it, so no reaction is owed either.
+		if( decision.responseMode === 'react' && !memoryNotice ){
 			const emoji = this.resolveReactionEmoji( decision )
 
 			if( emoji && replyTarget?.react ){
@@ -575,8 +1077,11 @@ class Assistant {
 			`Where it currently stands: ${decision.conversationState}`,
 			`Who is involved: ${keyParticipants}`,
 			`Tone: ${decision.vibe} — ${responseGuidance}`,
+			memoryNotice
+				? 'The memory step has already handled the request to remember something: its one-line result is shown above your reply. Answer the message itself and do not repeat, confirm or mention that line.'
+				: null,
 			'Say something natural to the room. Do not narrate the transcript, restate the analysis, or greet everyone.',
-		].join( '\n' )
+		].filter( line => line !== null ).join( '\n' )
 
 		const chatMessages = LLMao.composeConversationPrompt({
 			entries: transcriptEntries,
@@ -626,14 +1131,21 @@ class Assistant {
 
 		const cleaned = LLMao.stripTranscriptFurniture( responseText )
 
+		// The memory result is prepended here rather than trusted to the model,
+		// so the line a user sees is always the one the save actually produced.
+		const content = [memoryNotice, cleaned]
+			.filter( Boolean )
+			.join( '\n\n' )
+
 		// A model that emits only a stray glyph or nothing at all has nothing
-		// to say; posting "..." would read worse than staying quiet.
-		if( !/[\p{L}\p{N}]/u.test( cleaned ) ){
+		// to say; posting "..." would read worse than staying quiet. A memory
+		// notice is worth sending on its own, though.
+		if( !/[\p{L}\p{N}]/u.test( content ) ){
 			console.warn( `[AI][${channel.id}] Empty or garbled output; not sending anything.` )
 			return
 		}
 
-		const chunks = splitMessageMarkdown( cleaned )
+		const chunks = splitMessageMarkdown( content )
 
 		for( const [index, chunk] of chunks.entries() ){
 			const msg = await ( index === 0 && replyTarget

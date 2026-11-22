@@ -5,7 +5,7 @@ const fs = require( 'fs' )
 const path = require( 'path' )
 const YAML = require( 'yaml' )
 const { Ollama } = require( 'ollama' )
-const { DB_PATH, MAX_FACTS_PER_USER, MAX_FACT_LENGTH, MAX_CHANNEL_SUMMARY_LENGTH } = require( '@/constants/ai' )
+const { DB_PATH, MAX_FACTS_PER_USER, MAX_PINNED_FACTS_PER_USER, MAX_FACT_LENGTH, MAX_CHANNEL_SUMMARY_LENGTH } = require( '@/constants/ai' )
 const bakadb = require( '@/instances/bakadb' )
 const formatBytes = require( '@/utils/formatBytes' )
 
@@ -165,6 +165,65 @@ class LLMao {
 	}
 
 	/**
+	 * The facts a person explicitly asked to be remembered, oldest first.
+	 * Stored apart from `getUserFacts` so background extraction cannot evict
+	 * something someone asked for.
+	 * @param {string} userId
+	 * @returns {string[]}
+	 */
+	getPinnedFacts( userId ){
+		if( !userId )
+			return []
+
+		const record = bakadb.get( DB_PATH.MEMORY_USERS, userId )
+		return Array.isArray( record?.pinned ) ? record.pinned : []
+	}
+
+	/**
+	 * Everything remembered about one person: what they asked to be
+	 * remembered first, then what the memory writer picked up. This is what
+	 * both the prompt and the memory writer treat as already known.
+	 * @param {string} userId
+	 * @returns {string[]}
+	 */
+	getAllUserFacts( userId ){
+		return [...this.getPinnedFacts( userId ), ...this.getUserFacts( userId )]
+	}
+
+	/**
+	 * The fact as it should be stored, or an empty string when there is
+	 * nothing worth keeping.
+	 * @param {string} raw
+	 * @returns {string}
+	 */
+	normalizeFact( raw ){
+		if( typeof raw !== 'string' )
+			return ''
+
+		return raw.trim().replace( /\s+/g, ' ' ).slice( 0, MAX_FACT_LENGTH )
+	}
+
+	/**
+	 * Writes both fact lists of one person in a single save.
+	 * @param {string} userId
+	 * @param {string[]} facts
+	 * @param {string[]} pinned
+	 * @returns {{ facts: string[], pinned: string[] }}
+	 */
+	saveUserFacts( userId, facts, pinned ){
+		const record = {
+			facts: facts.slice( -MAX_FACTS_PER_USER ),
+			pinned: pinned.slice( -MAX_PINNED_FACTS_PER_USER ),
+			updatedAt: Date.now(),
+		}
+
+		bakadb.set( DB_PATH.MEMORY_USERS, userId, record )
+		bakadb.save()
+
+		return record
+	}
+
+	/**
 	 * Adds facts to what is remembered about one person, dropping duplicates
 	 * and the oldest entries so the list stays small enough to put in a prompt.
 	 * @param {string} userId
@@ -175,15 +234,13 @@ class LLMao {
 		if( !userId || !Array.isArray( facts ) || !facts.length )
 			return this.getUserFacts( userId )
 
-		const existing = this.getUserFacts( userId )
-		const seen = new Set( existing.map( fact => fact.toLowerCase() ) )
-		const merged = [...existing]
+		// Deduplicated against both lists: a fact someone asked to be
+		// remembered must not come back as an extracted duplicate.
+		const seen = new Set( this.getAllUserFacts( userId ).map( fact => fact.toLowerCase() ) )
+		const merged = [...this.getUserFacts( userId )]
 
 		for( const raw of facts ){
-			if( typeof raw !== 'string' )
-				continue
-
-			const fact = raw.trim().replace( /\s+/g, ' ' ).slice( 0, MAX_FACT_LENGTH )
+			const fact = this.normalizeFact( raw )
 
 			if( !fact || seen.has( fact.toLowerCase() ) )
 				continue
@@ -192,20 +249,196 @@ class LLMao {
 			merged.push( fact )
 		}
 
-		const trimmed = merged.slice( -MAX_FACTS_PER_USER )
+		return this.saveUserFacts( userId, merged, this.getPinnedFacts( userId ) ).facts
+	}
 
-		bakadb.set( DB_PATH.MEMORY_USERS, userId, {
-			facts: trimmed,
-			updatedAt: Date.now(),
-		})
-		bakadb.save()
+	/**
+	 * Replaces the extracted fact list of one person with a rewritten one,
+	 * leaving the pinned facts alone. Used after a model has merged
+	 * near-duplicates: the list it returns is normalised, de-duplicated
+	 * against the pinned facts as well, and capped like any other write.
+	 * @param {string} userId
+	 * @param {string[]} facts
+	 * @returns {string[]} the facts as stored
+	 */
+	replaceUserFacts( userId, facts ){
+		if( !userId )
+			return []
 
-		return trimmed
+		const pinned = this.getPinnedFacts( userId )
+		// A pinned fact is someone's explicit request, so a curated list may
+		// not quietly re-add it as an extracted duplicate.
+		const seen = new Set( pinned.map( fact => fact.toLowerCase() ) )
+		const merged = []
+
+		for( const raw of Array.isArray( facts ) ? facts : [] ){
+			const fact = this.normalizeFact( raw )
+
+			if( !fact || seen.has( fact.toLowerCase() ) )
+				continue
+
+			seen.add( fact.toLowerCase() )
+			merged.push( fact )
+		}
+
+		return this.saveUserFacts( userId, merged, pinned ).facts
+	}
+
+	/**
+	 * Stores a fact a person asked to be remembered. It is kept in the pinned
+	 * list, which background extraction never evicts, and an identical fact
+	 * that was extracted before is promoted rather than duplicated.
+	 * @param {string} userId
+	 * @param {string} fact
+	 * @returns {{ stored: string|null, facts: string[] }} the stored fact, or
+	 *   `null` when it was already pinned
+	 */
+	addPinnedFact( userId, fact ){
+		if( !userId )
+			return { stored: null, facts: [] }
+
+		const normalized = this.normalizeFact( fact )
+
+		if( !normalized )
+			return { stored: null, facts: this.getPinnedFacts( userId ) }
+
+		const pinned = this.getPinnedFacts( userId )
+
+		if( pinned.some( entry => entry.toLowerCase() === normalized.toLowerCase() ) )
+			return { stored: null, facts: pinned }
+
+		const extracted = this.getUserFacts( userId )
+			.filter( entry => entry.toLowerCase() !== normalized.toLowerCase() )
+
+		const record = this.saveUserFacts( userId, extracted, [...pinned, normalized] )
+
+		return { stored: normalized, facts: record.pinned }
+	}
+
+	/**
+	 * Rewrites one already-pinned fact in place, keeping its position in the
+	 * list. Used when a request that was stored short ("TypeScript") is asked
+	 * again and can now be written as a real phrase ("prefers TypeScript"):
+	 * the two are one fact, so the old wording is replaced rather than kept
+	 * beside the new one forever.
+	 *
+	 * Nothing happens when the old wording is not pinned. When the new wording
+	 * is already pinned too, the short copy is dropped and `duplicate` says so:
+	 * that is a repeat request, not a new save.
+	 * @param {string} userId
+	 * @param {string} from - the wording currently pinned
+	 * @param {string} to - the wording to store instead
+	 * @returns {{ changed: boolean, duplicate: boolean, facts: string[] }}
+	 */
+	replacePinnedFact( userId, from, to ){
+		if( !userId )
+			return { changed: false, duplicate: false, facts: [] }
+
+		const pinned = this.getPinnedFacts( userId )
+		const oldKey = this.normalizeFact( from ).toLowerCase()
+		const newFact = this.normalizeFact( to )
+
+		if( !oldKey || !newFact )
+			return { changed: false, duplicate: false, facts: pinned }
+
+		const index = pinned.findIndex( entry => entry.toLowerCase() === oldKey )
+
+		if( index === -1 )
+			return { changed: false, duplicate: false, facts: pinned }
+
+		// Already there under its new wording: drop the short copy, which is
+		// the same fact and would otherwise show up twice in the prompt.
+		const newKey = newFact.toLowerCase()
+
+		if( pinned.some( ( entry, i ) => i !== index && entry.toLowerCase() === newKey ) ){
+			return {
+				changed: true,
+				duplicate: true,
+				facts: this.saveUserFacts(
+					userId,
+					this.getUserFacts( userId ),
+					pinned.filter( ( _, i ) => i !== index ),
+				).pinned,
+			}
+		}
+
+		const next = [...pinned]
+		next[index] = newFact
+
+		return {
+			changed: true,
+			duplicate: false,
+			facts: this.saveUserFacts( userId, this.getUserFacts( userId ), next ).pinned,
+		}
+	}
+
+	/**
+	 * Drops an already-pinned wording that a fuller one now says in full, and
+	 * reports whether it did. A fact pinned before requests were phrased is a
+	 * bare fragment ("TypeScript"), and a later request can arrive worded
+	 * differently ("TypeScript as a preferred language") yet mean the same
+	 * thing. `replacePinnedFact` only matches the wording that was asked, so
+	 * without this the fragment would sit beside its phrase forever: curation
+	 * never touches the pinned list.
+	 *
+	 * Only a fragment is dropped, never a full phrase: a pinned line with no
+	 * space in it says nothing on its own, so a phrase that contains it is the
+	 * same fact written properly. A phrase is never removed on a guess.
+	 * @param {string} userId
+	 * @param {string} fact - the full wording about to be stored or already is
+	 * @returns {{ removed: boolean, facts: string[] }}
+	 */
+	dropSupersededPinnedFact( userId, fact ){
+		if( !userId )
+			return { removed: false, facts: [] }
+
+		const pinned = this.getPinnedFacts( userId )
+		const full = this.normalizeFact( fact )
+
+		// Only a phrase can cover a fragment. When phrasing failed the fact is
+		// stored as it was given, and a bare word must not drop itself.
+		if( !full || !/\s/.test( full ) )
+			return { removed: false, facts: pinned }
+
+		const key = full.toLowerCase()
+		// Matched as a whole word of the phrase, not as any substring: a
+		// pinned "art" must not be dropped because a later fact mentions
+		// "martial arts". Surrounding punctuation is trimmed so "TypeScript."
+		// still counts as the word TypeScript.
+		const trimToken = token => token.replace( /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '' )
+		const words = key.split( /\s+/ ).map( trimToken ).filter( Boolean )
+		// The fragment has to be what the phrase is about, near its start
+		// ("prefers TypeScript"), never an aside further along ("prefers
+		// TypeScript over Kotlin"): deleting a fact someone asked for on a
+		// passing mention is not a tidy-up.
+		const subjectWords = new Set( words.slice( 0, 3 ) )
+		// The last match, so the most recent request goes. Only a real word
+		// counts as the fragment this exists for, and only a single word.
+		const index = pinned.reduce( ( found, entry, i ) => {
+			const candidate = trimToken( entry.toLowerCase() )
+
+			return candidate.length >= 3 && !/\s/.test( candidate ) && subjectWords.has( candidate )
+				? i
+				: found
+		}, -1 )
+
+		if( index === -1 )
+			return { removed: false, facts: pinned }
+
+		const next = this.saveUserFacts(
+			userId,
+			this.getUserFacts( userId ),
+			pinned.filter( ( _, i ) => i !== index ),
+		)
+
+		return { removed: true, facts: next.pinned }
 	}
 
 	/**
 	 * Everything remembered about the people in a transcript, as prompt text:
 	 * one line per speaker, using the same labels the model already sees.
+	 * Facts someone asked to be remembered come first in each line, so they
+	 * survive a prompt that is cut short.
 	 * @param {Map<string, string>} speakerLabels - authorId -> speaker label
 	 * @param {object[]} [entries] - from `buildTranscript`, to name only people present
 	 * @returns {string} empty when nothing is remembered
@@ -220,7 +453,7 @@ class LLMao {
 			if( present.size && !present.has( userId ) )
 				continue
 
-			const facts = this.getUserFacts( userId )
+			const facts = this.getAllUserFacts( userId )
 
 			if( !facts.length )
 				continue

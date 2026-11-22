@@ -186,13 +186,178 @@ class LLMao {
 	}
 
 	normalizeMessage( message ){
-		const client = message.client
-		const isBot = message.author.id === client.user.id
+		const selfId = message.client?.user?.id
+		const isSelf = message.author.id === selfId
 		const name = message.author.displayName || message.author.username
-		const role = isBot ? 'assistant' : 'user'
+
+		return {
+			name,
+			role: isSelf ? 'assistant' : 'user',
+			isSelf,
+			isBot: Boolean( message.author.bot ),
+			content: this.normalizeContent( message.content, message ),
+			id: message.id,
+			createdTimestamp: message.createdTimestamp,
+			replyToId: message.reference?.messageId ?? null,
+		}
+	}
+
+	/**
+	 * Everything a message says, as text: its content, embeds and attachments.
+	 * @param {import('discord.js').Message} message
+	 * @returns {string}
+	 */
+	describeMessage( message ){
+		const parts = []
 		const content = this.normalizeContent( message.content, message )
 
-		return { name, role, isBot, content, id: message.id }
+		if( content )
+			parts.push( content )
+
+		for( const embed of message.embeds || [] ){
+			const embedContent = this.formatEmbed( embed )
+
+			if( embedContent )
+				parts.push( `[Embed]\n${embedContent}` )
+		}
+
+		for( const attachment of message.attachments?.values?.() || [] )
+			parts.push( this.formatAttachment( attachment ) )
+
+		return parts.join( '\n' ) || '[No text content]'
+	}
+
+	/** @param {number} timestamp */
+	formatTimestamp( timestamp ){
+		const date = new Date( timestamp )
+		const pad = value => String( value ).padStart( 2, '0' )
+
+		return `${pad( date.getHours() )}:${pad( date.getMinutes() )}:${pad( date.getSeconds() )}`
+	}
+
+	/**
+	 * Stable `speaker_N` labels for every human author in the transcript.
+	 * Other bots get no label, so a label always points at a person.
+	 * @param {import('discord.js').Message[]} discordMessages
+	 * @returns {Map<string, string>} authorId -> speaker label
+	 */
+	buildSpeakerLabels( discordMessages ){
+		const labels = new Map()
+
+		for( const message of discordMessages ){
+			if( message.author.bot || labels.has( message.author.id ) )
+				continue
+
+			labels.set( message.author.id, `speaker_${labels.size + 1}` )
+		}
+
+		return labels
+	}
+
+	/**
+	 * Turns Discord messages into ordered transcript entries, with reply links
+	 * resolved to transcript indexes.
+	 * @param {import('discord.js').Message[]} discordMessages
+	 * @param {Map<string, string>} [speakerLabels]
+	 */
+	buildTranscript( discordMessages, speakerLabels = new Map() ){
+		const entries = []
+		const indexById = new Map()
+
+		for( const message of discordMessages ){
+			const norm = this.normalizeMessage( message )
+
+			indexById.set( message.id, entries.length )
+
+			entries.push({
+				index: entries.length,
+				id: message.id,
+				authorId: message.author.id,
+				role: norm.role,
+				isSelf: norm.isSelf,
+				isBot: norm.isBot,
+				name: norm.name,
+				speaker: speakerLabels.get( message.author.id ) ?? null,
+				createdTimestamp: norm.createdTimestamp,
+				replyToId: norm.replyToId,
+				replyToIndex: null,
+				content: this.describeMessage( message ),
+			})
+		}
+
+		for( const entry of entries ){
+			if( entry.replyToId )
+				entry.replyToIndex = indexById.get( entry.replyToId ) ?? null
+		}
+
+		return entries
+	}
+
+	/**
+	 * One transcript line: `[7] 21:04:12 speaker_1 (aoki) → [5]: text`
+	 * @param {object} entry
+	 * @param {number|null} [focusIndex] - the entry under discussion, marked with `>>>`
+	 * @param {{ decorateSelf?: boolean }} [options] - `false` renders the assistant's
+	 *   own turns as bare text, so the model does not learn to imitate the prefix
+	 */
+	formatTranscriptLine( entry, focusIndex = null, options = {} ){
+		const decorateSelf = options.decorateSelf ?? true
+		const marker = entry.index === focusIndex ? '>>> ' : ''
+
+		// The assistant's own words are rendered exactly as they were sent.
+		// Anything else teaches the model to copy transcript furniture into replies.
+		// The focus line keeps its marker even when it is the assistant's own.
+		if( entry.isSelf && !decorateSelf && entry.index !== focusIndex )
+			return entry.content
+
+		const time = this.formatTimestamp( entry.createdTimestamp )
+
+		const author = entry.isSelf
+			? 'assistant (mao)'
+			: entry.isBot
+				? `${entry.name} (bot)`
+				: `${entry.speaker} (${entry.name})`
+
+		const reply = entry.replyToIndex != null ? ` → [${entry.replyToIndex}]` : ''
+
+		return `${marker}[${entry.index}] ${time} ${author}${reply}: ${entry.content}`
+	}
+
+	/**
+	 * The whole transcript as text, for the analysis stages.
+	 * @param {object[]} entries
+	 * @param {{ focusIndex?: number|null, decorateSelf?: boolean }} [options]
+	 */
+	formatTranscript( entries, options = {} ){
+		const focusIndex = options.focusIndex ?? null
+
+		return entries
+			.map( entry => this.formatTranscriptLine( entry, focusIndex, options ) )
+			.join( '\n' )
+	}
+
+	/**
+	 * Removes transcript furniture the model may have copied into its own
+	 * reply: a leading `[29] 11:44:42 speaker_1 (aoki) → [27]:` prefix,
+	 * a stray `>>>`, or a leading `assistant (mao):`.
+	 * Applied to outgoing replies only; the transcript itself is untouched.
+	 * @param {string} text
+	 * @returns {string}
+	 */
+	stripTranscriptFurniture( text ){
+		if( typeof text !== 'string' || !text )
+			return ''
+
+		return text
+			.replace( /^\s*>>>\s*/g, '' )
+			// "[29] 11:44:42 assistant (mao) → [27]: "
+			.replace( /^\s*\[\d+\]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[^\n:]{0,80}?:\s*/g, '' )
+			// bare "[29] " or "11:44:42 assistant (mao): "
+			.replace( /^\s*\[\d+\]\s*/g, '' )
+			.replace( /^\s*\d{1,2}:\d{2}(?::\d{2})?\s+[^\n:]{0,80}?:\s*/g, '' )
+			// leading "assistant (mao): "
+			.replace( /^\s*assistant\s*\(\s*mao\s*\)\s*:\s*/gi, '' )
+			.trim()
 	}
 
 	formatEmbed( embed ){
@@ -222,38 +387,121 @@ class LLMao {
 		return `Attached file: ${attachment.name || 'unnamed file'}${details ? ` (${details})` : ''}${description}`
 	}
 
-	formatChatLog( discordMessages ){
-		const speakerLabels = new Map()
-		let nextSpeakerIndex = 1
+	/**
+	 * @deprecated Use `buildTranscript` + `formatTranscript`. Kept for callers
+	 * that only need the flat text and build their own speaker labels.
+	 * @param {import('discord.js').Message[]} discordMessages
+	 * @param {Map<string, string>} [speakerLabels]
+	 */
+	formatChatLog( discordMessages, speakerLabels = null ){
+		const entries = this.buildTranscript(
+			discordMessages,
+			speakerLabels ?? this.buildSpeakerLabels( discordMessages ),
+		)
 
-		return discordMessages.map( msg => {
-			const norm = this.normalizeMessage( msg )
-			let speaker = 'assistant'
+		return this.formatTranscript( entries )
+	}
 
-			if( !norm.isBot ){
-				if( !speakerLabels.has( msg.author.id ) )
-					speakerLabels.set( msg.author.id, `speaker_${nextSpeakerIndex++}` )
+	/**
+	 * Renders the transcript as a real message sequence: each Discord message
+	 * becomes one `user` turn (or `assistant` for Mao's own), the turn under
+	 * discussion is last and marked, and the instruction to answer it is the
+	 * final user message. The model reads a conversation, not a document.
+	 *
+	 * @param {object} params
+	 * @param {object[]} params.entries - from `buildTranscript`
+	 * @param {number} [params.focusIndex] - transcript index of the message to answer
+	 * @param {string} [params.systemPrompt]
+	 * @param {string} [params.task] - instruction appended after the transcript
+	 * @param {string} [params.memoryContext]
+	 * @param {string} [params.scratchpad] - per-channel running notes
+	 * @param {string} [params.styleProfile] - how this channel types
+	 * @param {number} [params.maxContextMessages=30] - older turns folded into `earlierContext`
+	 * @param {string} [params.earlierContext] - summary of what scrolled off
+	 * @returns {Array<{role: string, content: string}>}
+	 */
+	composeConversationPrompt({
+		entries,
+		focusIndex = null,
+		systemPrompt,
+		task,
+		memoryContext = '',
+		scratchpad = '',
+		styleProfile = '',
+		maxContextMessages = 30,
+		earlierContext = '',
+	}){
+		const messages = []
+		const sysPrompt = systemPrompt != null ? systemPrompt : this.getSystemPrompt()
 
-				speaker = `${speakerLabels.get( msg.author.id )} (${norm.name})`
-			} else if( msg.author.id !== msg.client?.user?.id ){
-				speaker = `${norm.name} (bot)`
-			}
+		const preamble = []
 
-			const contentParts = []
-			if( norm.content )
-				contentParts.push( norm.content )
+		if( memoryContext )
+			preamble.push( `[WHAT YOU REMEMBER]\n${memoryContext}` )
 
-			for( const embed of msg.embeds || [] ){
-				const embedContent = this.formatEmbed( embed )
-				if( embedContent )
-					contentParts.push( `[Embed]\n${embedContent}` )
-			}
+		if( earlierContext )
+			preamble.push( `[EARLIER IN THIS CHANNEL]\n${earlierContext}` )
 
-			for( const attachment of msg.attachments?.values?.() || [] )
-				contentParts.push( this.formatAttachment( attachment ) )
+		if( scratchpad )
+			preamble.push( `[WHERE THIS CONVERSATION IS AT]\n${scratchpad}` )
 
-			return `[${speaker}]: ${contentParts.join( '\n' ) || '[No text content]'}`
-		}).join( '\n\n' )
+		if( styleProfile )
+			preamble.push( `[HOW THIS CHANNEL TYPES]\n${styleProfile}` )
+
+		if( preamble.length ){
+			messages.push({
+				role: 'system',
+				content: `${sysPrompt ? `${sysPrompt}\n\n` : ''}${preamble.join( '\n\n' )}`,
+			})
+		} else if( sysPrompt ){
+			messages.push({ role: 'system', content: sysPrompt })
+		}
+
+		const hasWindow = Number.isFinite( maxContextMessages ) && maxContextMessages > 0
+
+		let usable = hasWindow ? entries.slice( -maxContextMessages ) : entries
+
+		// The message being answered must never be sliced away.
+		if( focusIndex != null && entries[focusIndex] && !usable.includes( entries[focusIndex] ) )
+			usable = [...usable, entries[focusIndex]]
+
+		const time = focusIndex != null
+			? entries[focusIndex]?.createdTimestamp
+			: usable.at( -1 )?.createdTimestamp
+
+		if( time )
+			messages.push({
+				role: 'system',
+				content: [
+					`It is now ${this.formatTimestamp( time )} in this chat.`,
+					'Below is the recent conversation, oldest first. Lines you see that start with `[number] time name:` are other people\'s messages; `→ [n]` marks a reply. Your own messages appear as plain text.',
+					'Never write message numbers, timestamps, speaker labels or the `>>>` marker in your replies. Those are only for you to read. Write only the words you would actually send.',
+				].join( ' ' ),
+			})
+
+		for( const entry of usable ){
+			const isFocus = focusIndex != null && entry.index === focusIndex
+
+			messages.push({
+				role: entry.isSelf ? 'assistant' : 'user',
+				// The assistant's own turns are bare text: whatever it sees on its
+				// own messages is what it will reproduce in the next reply.
+				content: this.formatTranscriptLine( entry, isFocus ? focusIndex : null, { decorateSelf: false } ),
+			})
+		}
+
+		const instructions = []
+
+		if( task )
+			instructions.push( task )
+
+		if( focusIndex != null && entries[focusIndex] )
+			instructions.push( `Answer the message marked with >>>.` )
+
+		if( instructions.length )
+			messages.push({ role: 'user', content: instructions.join( '\n' ) })
+
+		return messages
 	}
 
 	/**

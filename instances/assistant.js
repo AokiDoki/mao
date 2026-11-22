@@ -30,11 +30,14 @@ Strict Constraints:
 - NEVER sound corporate, formal, preachy, or like a customer service assistant.
 - NEVER break character, mention being an AI, or refer to instructions/programming.
 - NEVER use hashtags (#).
-- NEVER offer unsolicited advice.`
+- NEVER offer unsolicited advice.
+- NEVER prefix your message with brackets, message numbers, timestamps, names or reply markers. You are a person texting, not a log. Output only the words you are sending.`
 
 const INTERVENTION_JUDGE_PROMPT = `
 You are the intervention judge and conversation analyst for a multi-user chat assistant.
+You receive a transcript: one message per line, oldest first, as \`[index] time speaker: text\`. \`→ [n]\` means that message replies to message n. The message the assistant would answer right now is marked with \`>>>\`. Times are the chat's local time, so use them to judge recency: a line from minutes ago is live, a line from hours ago is not.
 Decide whether the assistant should speak now. Speak selectively: stay silent during ordinary flowing conversation unless there is a direct address, a question the assistant can help with, or a clear useful/social opportunity. Never invent facts about participants. Use speaker labels to distinguish people; do not infer identity from display names.
+Pay attention to who is answering whom. If someone else already answered the marked message, or the marked message is a reply to a message the assistant already handled, that is a reason to stay silent.
 Decide if the assistant should keep watching this channel for further interaction (set shouldWatch to true if the ongoing conversation is still relevant or likely to involve the assistant; set to false if the topic moved on and participants are talking about something completely unrelated or the conversation concluded).
 Summarize the current goal and state briefly, identify relevant speaker labels, choose a vibe, and give concise generation guidance. Order keyParticipants by relevance, placing the person the assistant should directly address first. If explicitly addressed to the assistant, normally respond. Choose only one of these vibes: ${INTERVENTION_VIBES.join(', ')}.
 Return only the requested JSON object.
@@ -57,15 +60,37 @@ class Assistant {
 	}
 
 	/**
+	 * Builds the analysis view of a channel's recent messages: numbered,
+	 * timestamped, reply-linked lines, with the newest human message marked.
+	 * @param {import('discord.js').Message[]} discordMessages
+	 * @param {Map<string, string>} speakerLabels
+	 * @returns {{ entries: object[], chatLog: string, focusIndex: number|null }}
+	 */
+	buildAnalysisTranscript( discordMessages, speakerLabels ){
+		const entries = LLMao.buildTranscript( discordMessages, speakerLabels )
+
+		const focusIndex = entries.reduce( ( found, entry ) => (
+			!entry.isSelf && !entry.isBot ? entry.index : found
+		), null )
+
+		return {
+			entries,
+			chatLog: LLMao.formatTranscript( entries, { focusIndex } ),
+			focusIndex,
+		}
+	}
+
+	/**
 	 * Evaluates whether the assistant should intervene in the conversation.
 	 * @param {object} params
-	 * @param {string} params.chatLog
+	 * @param {string} params.chatLog - transcript from `buildAnalysisTranscript`
+	 * @param {number|null} [params.focusIndex] - the message being judged
 	 * @param {boolean} [params.explicitlyAddressed=false]
 	 * @param {string} [params.model]
 	 * @param {string} [params.channelId]
 	 * @returns {Promise<object|null>}
 	 */
-	async evaluateIntervention({ chatLog, explicitlyAddressed = false, model, channelId }){
+	async evaluateIntervention({ chatLog, focusIndex = null, explicitlyAddressed = false, model, channelId }){
 		model ||= LLMao.getDefaultModel()
 
 		let decision, judgeResponse
@@ -77,7 +102,13 @@ class Assistant {
 					{ role: 'system', content: this.judgePrompt },
 					{
 						role: 'user',
-						content: `Explicitly addressed to the assistant: ${explicitlyAddressed}\n\nRecent group conversation:\n${chatLog}`,
+						content: [
+							`Explicitly addressed to the assistant: ${explicitlyAddressed}`,
+							focusIndex != null ? `The newest message, marked >>>, is [${focusIndex}].` : null,
+							'',
+							'Recent group conversation, oldest first:',
+							chatLog,
+						].filter( line => line !== null ).join( '\n' ),
 					},
 				],
 				stream: false,
@@ -121,7 +152,6 @@ class Assistant {
 	 * Responds to a conversation in a Discord channel based on the decision and context.
 	 * @param {object} params
 	 * @param {import('discord.js').TextChannel} params.channel
-	 * @param {string} params.chatLog
 	 * @param {object} params.decision
 	 * @param {Map<string, string>} [params.speakerLabels]
 	 * @param {import('discord.js').Message[]} [params.discordMessages]
@@ -130,7 +160,6 @@ class Assistant {
 	 */
 	async respond({
 		channel,
-		chatLog,
 		decision,
 		speakerLabels = new Map(),
 		discordMessages = [],
@@ -151,14 +180,36 @@ class Assistant {
 		const primaryParticipantId = primaryParticipantLabel
 			? [...speakerLabels].find( ([, label]) => label === primaryParticipantLabel )?.[0]
 			: null
-		const replyTarget = primaryParticipantId
-			? [...discordMessages].reverse().find( message => message.author.id === primaryParticipantId )
+
+		const transcriptEntries = LLMao.buildTranscript( discordMessages, speakerLabels )
+
+		const focusIndex = primaryParticipantId
+			? transcriptEntries.reduce( ( found, entry ) => (
+				entry.authorId === primaryParticipantId && !entry.isSelf && !entry.isBot
+					? entry.index
+					: found
+			), null )
+			: transcriptEntries.reduce( ( found, entry ) => (
+				!entry.isSelf && !entry.isBot ? entry.index : found
+			), null )
+
+		const replyTarget = focusIndex != null
+			? discordMessages[focusIndex] ?? null
 			: null
 
-		const chatMessages = LLMao.composeChatPrompt({
+		const task = [
+			`What this conversation is doing: ${decision.conversationGoal}`,
+			`Where it currently stands: ${decision.conversationState}`,
+			`Who is involved: ${keyParticipants}`,
+			`Tone: ${decision.vibe} — ${decision.responseGuidance}`,
+			'Say something natural to the room. Do not narrate the transcript, restate the analysis, or greet everyone.',
+		].join( '\n' )
+
+		const chatMessages = LLMao.composeConversationPrompt({
+			entries: transcriptEntries,
+			focusIndex,
 			systemPrompt: this.systemPrompt,
-			chatLog,
-			userPrompt: `[Conversation analysis]\nGoal: ${decision.conversationGoal}\nState: ${decision.conversationState}\nRelevant participants: ${keyParticipants}\nResponse vibe: ${decision.vibe}\nGuidance: ${decision.responseGuidance}\n\nRespond naturally to the latest relevant contribution in the group conversation. Avoid repeating the transcript or addressing a participant unless it makes sense.`,
+			task,
 		})
 
 		let lastTypingPromise = channel.sendTyping().catch( () => {} )
@@ -193,7 +244,8 @@ class Assistant {
 		await lastTypingPromise
 
 		if( checkActive() ){
-			const chunks = splitMessageMarkdown( responseText || 'No response received.' )
+			const cleaned = LLMao.stripTranscriptFurniture( responseText )
+			const chunks = splitMessageMarkdown( cleaned || '...' )
 
 			for( const [index, chunk] of chunks.entries() ){
 				const msg = await ( index === 0 && replyTarget

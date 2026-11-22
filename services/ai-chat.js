@@ -23,6 +23,7 @@ module.exports = {
 			DB_PATH,
 		} = require( '@/constants/ai' )
 		const MESSAGE_LOG_LIMIT = 30
+		const ADDRESSING_WINDOW = 3
 
 		let isEnabled = false
 		/** @type {SegmentedTTLMap} */
@@ -102,23 +103,25 @@ module.exports = {
 			if( !modelData || !isEnabled )
 				return
 
-			const chatLog = LLMao.formatChatLog( discordMessages )
-			const speakerLabels = new Map()
+			// Speaker labels are built once here and passed down, so the analysis
+			// stages and the responder always agree on who speaker_N is.
+			const speakerLabels = LLMao.buildSpeakerLabels( discordMessages )
 
-			for( const message of discordMessages ){
-				if( message.author.bot || speakerLabels.has( message.author.id ) )
-					continue
-				speakerLabels.set( message.author.id, `speaker_${speakerLabels.size + 1}` )
-			}
+			const { chatLog, focusIndex } = assistant.buildAnalysisTranscript( discordMessages, speakerLabels )
+
+			// Only the most recent messages count as addressing the assistant,
+			// so an old ping does not bias every later evaluation.
+			const recentMessages = discordMessages.slice( -ADDRESSING_WINDOW )
 
 			const assistantMessageIds = new Set( discordMessages
 				.filter( message => message.author.id === client.user.id )
 				.map( message => message.id ) )
-			const explicitlyAddressed = discordMessages.some( message =>
+			const explicitlyAddressed = recentMessages.some( message =>
 				message.mentions.has( client.user ) || assistantMessageIds.has( message.reference?.messageId ) )
 
 			const decision = await assistant.evaluateIntervention({
 				chatLog,
+				focusIndex,
 				explicitlyAddressed,
 				model,
 				channelId: channel.id,
@@ -137,7 +140,6 @@ module.exports = {
 
 			await assistant.respond({
 				channel,
-				chatLog,
 				decision,
 				speakerLabels,
 				discordMessages,

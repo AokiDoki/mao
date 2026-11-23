@@ -187,17 +187,28 @@ class Response {
 	resetSession(){
 		this.#session?.cancel()
 		this.#session = new ResponseSession( this )
-		this.messages = []
 	}
 
+	/**
+	 * Sends, edits or splits the response and returns the message(s) that hold
+	 * it now. The `answers` of the destination in the meta data store are the
+	 * only record of those messages, so a later call edits the same ones
+	 * instead of posting the response again.
+	 * @param {*} content
+	 * @param {object} [options]
+	 * @returns {Promise<Message | Message[]>}
+	 */
 	async update( content, options = {} ){
 		const useEvenInterval = !!options?.useEvenInterval
 		const isMultiMessage = !!options?.multiMessage || !!options?.splitMarkdown || !!options?.seamlessSplit
 
 		if( this.#pendingRequest instanceof Promise ){
+			// Held locally: the chain below clears `#pendingRequest` before this
+			// callback runs, so reading the field here would give `null`.
+			const pendingRequest = this.#pendingRequest
 			this.#pendingContent = content
 
-			return this.#pendingRequest
+			return pendingRequest
 				.then( () => {
 					if( this.#pendingContent === content ){
 						const pendingContent = this.#pendingContent
@@ -205,7 +216,7 @@ class Response {
 						return this.update( pendingContent, options )
 					}
 
-					return this.#pendingRequest
+					return pendingRequest
 				})
 		}
 
@@ -222,6 +233,9 @@ class Response {
 				.filter( m => m instanceof Message && !m.deleted )
 				.sort( ( a, b ) => a.createdTimestamp - b.createdTimestamp )
 			)
+
+		/** @type {(Message | null)[]} what the response ends up as, per chunk */
+		const resultMessages = []
 
 		if( isMultiMessage ){
 			const rawContent = typeof content === 'object' && content !== null
@@ -246,22 +260,22 @@ class Response {
 						await messages[i].edit( chunkPayload )
 				} else {
 					messages[i] = await this.destination.send({ ...chunkPayload, reply: i === 0 })
+					this.metaDataStore.add( messages[i], 'answers' )
 				}
+
+				resultMessages[i] = messages[i]
 			})
 		}
 
-		if( this.messages.length > chunks.length ){
-			chain = chain.then( async () => {
-				const extraMessages = this.messages.splice( chunks.length )
+		// A response that got shorter leaves messages behind that no longer
+		// hold any chunk. They are found through the meta data store, which is
+		// the only record of what this destination has answered with.
+		chain = chain.then( async () => {
+			const messages = await messagesPromise
+			const extraMessages = messages.slice( chunks.length )
 
-				await Promise.all( extraMessages.map( async msg => {
-					msg = await msg
-
-					if( msg && !msg.deleted )
-						return msg.delete().catch( () => {} )
-				}) )
-			})
-		}
+			await Promise.all( extraMessages.map( msg => msg.delete().catch( () => {} ) ) )
+		})
 
 		if( useEvenInterval ){
 			chain = chain.then( async () => {
@@ -272,7 +286,7 @@ class Response {
 		return this.#pendingRequest = chain
 			.then( () => {
 				this.#pendingRequest = null
-				return isMultiMessage ? this.messages : this.messages[0]
+				return isMultiMessage ? resultMessages : resultMessages[0]
 			})
 	}
 }

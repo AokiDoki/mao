@@ -9,6 +9,7 @@ module.exports = {
 	initializedAt: -1,
 	isLoggedIn: false,
 	loggedIn: -1,
+	root: __dirname,
 }
 
 setInterval( () => {
@@ -53,6 +54,7 @@ async function main() {
 		text: '[Index] Declaring custom methods',
 		query: 'methods/*.js',
 		callback: method => void method(),
+		cwd: __dirname,
 	})
 
 	// Initializing services //

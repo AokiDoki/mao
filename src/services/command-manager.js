@@ -7,6 +7,7 @@ module.exports = {
 	name: "Command Manager",
 	alwaysOn: true,
 	init({ sb }){
+		const { root } = require( '@/index' )
 		const { includeFiles } = require( '@/utils/includeFiles' )
 		const CM = require( '@/instances/command-manager' )
 		const MESSAGE_HANDLER_PRIORITIES = require( '@/constants/message-handler-priorities' )
@@ -24,6 +25,7 @@ module.exports = {
 					const module = CM.addModule( settings )
 					folderLookup.set( folder, module )
 				},
+				cwd: root,
 			})
 
 			/// Commands ///
@@ -59,7 +61,8 @@ module.exports = {
 							return CM.addCommand({ ...options, module })
 						},
 					})
-				}
+				},
+				cwd: root,
 			})
 		})
 	}

@@ -2,7 +2,7 @@
 require = global.alias(require)
 module.exports = {
 	async init(){
-		const { verbose: { SM: verboseMode } } = require( '@/index' );
+		const { verbose: { SM: verboseMode }, root } = require( '@/index' );
 		const { basename } = require( 'path' );
 		const client = require( '@/instances/client' )
 		const serviceManager = require( '@/instances/service-manager' )
@@ -39,6 +39,7 @@ module.exports = {
 					logPop()
 				}
 			},
+			cwd: root,
 		})
 
 		// Boot up enabled services after login //

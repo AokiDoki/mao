@@ -2,7 +2,7 @@
 	"name": "mao2",
 	"version": "2.1.0",
 	"description": "yes",
-	"main": "mao.js",
+	"main": "src/mao.js",
 	"engines": {
 		"node": "^20.14.0"
 	},

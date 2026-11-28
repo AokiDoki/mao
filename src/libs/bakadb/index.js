@@ -74,7 +74,7 @@ class BakaDB extends events {
 	}
 
 	init( path ){
-		this.path = ( typeof path === 'string' && path ) ? path.replace( /^(?!\.[/\\])[/\\]?([\w\s_-]+)(?!:)/, './$1' ) : './bdb'
+		this.path = ( typeof path === 'string' && path ) ? path.replace( /^(?!\.[/\\])[/\\]?([\w\s_-]+)(?!:)/, '../$1' ) : '../bdb'
 		let data = {}
 
 		if( fs.existsSync( this.path ) ){

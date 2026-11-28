@@ -1,9 +1,10 @@
 const fs = require( 'fs' )
+const { join } = require( 'path' )
 const YAML = require( 'yaml' )
 
 function resolvePath( path ){
 	return path.startsWith( '@/' )
-		? __dirname + path.substring(1)
+		? join( __dirname, path.substring(1) )
 		: path
 }
 

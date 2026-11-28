@@ -16,7 +16,7 @@ if [ ! -z "$error" ]; then
   exit 2
 fi
 
-cd $LOCATION
-"$NVM_DIR/versions/node/v20.14.0/bin/node" .
+cd "$LOCATION"
+"$NVM_DIR/versions/node/v20.14.0/bin/node" . "$@"
 
 echo

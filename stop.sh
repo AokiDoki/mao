@@ -6,20 +6,36 @@ if [ ! -n "$LOCATION" ]; then
 	source "./launch-config.sh"
 fi
 
-# Script #
-cd $LOCATION
+# Flags #
+IS_DEV=false
+ATTACH=false
+for arg in "$@"; do
+	case "$arg" in
+		--dev) IS_DEV=true ;;
+		-x) ATTACH=true ;;
+	esac
+done
 
-echo "Stopping $APP_NAME..."
-kill $(ps h --ppid $(screen -ls | grep $SESSION_NAME | cut -d. -f1) -o pid)
-
-if [ "$1" = "-x" ]; then
-	screen -x $SESSION_NAME
+if [ "$IS_DEV" = true ]; then
+	SESSION_NAME="$DEV_SESSION_NAME"
+else
+	SESSION_NAME="$PROD_SESSION_NAME"
 fi
 
-if screen -ls $SESSION_NAME > /dev/null 2>&1; then
+# Script #
+cd "$LOCATION"
+
+echo "Stopping $APP_NAME..."
+kill $(ps h --ppid $(screen -ls | grep "$SESSION_NAME" | cut -d. -f1) -o pid)
+
+if [ "$ATTACH" = true ]; then
+	screen -x "$SESSION_NAME"
+fi
+
+if screen -ls "$SESSION_NAME" > /dev/null 2>&1; then
 	sleep 1
 
-	while screen -ls $SESSION_NAME > /dev/null 2>&1; do
+	while screen -ls "$SESSION_NAME" > /dev/null 2>&1; do
 		echo "Waiting for $APP_NAME to shutdown gracefully..."
 		sleep 1
 	done

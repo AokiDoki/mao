@@ -1,9 +1,9 @@
 #!/bin/bash
 
-export LOCATION="/home/aoki/mao"
+export LOCATION="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export APP_NAME="Mao"
 export SESSION_NAME="mao"
-export START_SCRIPT="scripts/start.sh"
-export STOP_SCRIPT="scripts/stop.sh"
-export LAUNCH_CONFIG="scripts/launch-config.sh"
-export LAUNCH_COMMAND="scripts/launch-command.sh"
+export START_SCRIPT="start.sh"
+export STOP_SCRIPT="stop.sh"
+export LAUNCH_CONFIG="launch-config.sh"
+export LAUNCH_COMMAND="launch-command.sh"

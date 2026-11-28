@@ -17,6 +17,6 @@ if [ ! -z "$error" ]; then
 fi
 
 cd $LOCATION
-/home/aoki/.nvm/versions/node/v20.14.0/bin/node .
+"$NVM_DIR/versions/node/v20.14.0/bin/node" .
 
 echo

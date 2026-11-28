@@ -29,8 +29,12 @@ for f in launch-config.sh launch-command.sh start.sh stop.sh; do
 done
 
 # Install and enable systemd service
-if [[ -f $PATH_TO_MAO_SERVICE ]]; then
-  sudo cp $PATH_TO_MAO_SERVICE $PATH_IN_SYSTEMD
+if [[ -f "$PATH_TO_MAO_SERVICE" ]]; then
+  ESCAPED_BASE_DIR="${BASE_DIR//\\/\\\\}"
+  ESCAPED_BASE_DIR="${ESCAPED_BASE_DIR//|/\\|}"
+  ESCAPED_BASE_DIR="${ESCAPED_BASE_DIR//&/\\&}"
+  sed "s|<WORKING_DIRECTORY>|$ESCAPED_BASE_DIR|g" "$PATH_TO_MAO_SERVICE" | sudo tee "$PATH_IN_SYSTEMD" >/dev/null
+  sudo chmod 0644 "$PATH_IN_SYSTEMD"
   sudo systemctl daemon-reload
   sudo systemctl enable mao.service
   echo "- [SUCCESS] Installed and enabled mao.service"

@@ -7,8 +7,8 @@ Type=forking
 User=aoki
 Group=aoki
 WorkingDirectory=<WORKING_DIRECTORY>
-ExecStart=<WORKING_DIRECTORY>/scripts/start.sh
-ExecStop=<WORKING_DIRECTORY>/scripts/stop.sh
+ExecStart=<WORKING_DIRECTORY>/start.sh
+ExecStop=<WORKING_DIRECTORY>/stop.sh
 Restart=never
 RestartSec=1
 

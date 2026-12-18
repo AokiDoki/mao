@@ -36,6 +36,29 @@ module.exports = {
 		let watchChannelCache = null
 		/** @type {Map<import('discord.js').TextChannel, number>} */
 		let busyTimestampsMap = null
+		/** The last provider fault warned about, so a broken entry is logged once. */
+		let lastProviderFault = null
+
+		/**
+		 * Warn about a provider fault once in a row. A channel evaluates on every
+		 * message, so without this a misconfigured provider would write the same
+		 * line all day. A successful show() clears the slot, so a fault that comes
+		 * back after a fix is warned about again.
+		 * @param {Error & { code?: string, providerKey?: string }} error
+		 */
+		function logProviderFault( error ){
+			const code = error?.name === 'ProviderConfigError' ? error.code : 'request_failed'
+			const providerKey = error?.providerKey || LLMao.getCurrentProviderKey()
+			const fault = `${providerKey}/${code}`
+
+			if( fault === lastProviderFault )
+				return
+
+			lastProviderFault = fault
+			console.warn( code === 'request_failed'
+				? `[AI] AI chat is paused after a failed request: ${error.message || error}`
+				: `[AI] AI chat is off until the provider is fixed: ${error.message || error}` )
+		}
 
 		sb.onEnabled( () => {
 			isEnabled = true
@@ -82,7 +105,7 @@ module.exports = {
 				})
 		}
 
-		async function _evaluateChannel( channel, hasBeenPinged ){
+		async function _evaluateChannel( channel ){
 			if( !isEnabled || !channel?.messages?.fetch )
 				return
 
@@ -105,8 +128,20 @@ module.exports = {
 			if( !latestUserMessage )
 				return
 
-			const model = LLMao.getDefaultModel()
-			const modelData = await LLMao.show({ model }).catch( () => false )
+			// The default model is the provider's own now, on either engine; a
+			// missing one raises no_model through the same catch as any fault.
+			let model
+			const modelData = await ( async () => {
+				const key = LLMao.getCurrentProviderKey()
+				model = LLMao.getDefaultModel( key )
+				return LLMao.show({ model })
+			} )().catch( error => {
+				logProviderFault( error )
+				return false
+			})
+
+			if( modelData )
+				lastProviderFault = null
 
 			if( !modelData || !isEnabled )
 				return
@@ -161,9 +196,8 @@ module.exports = {
 			})
 		}
 
-		sb.api( 'eval', ( channel ) => {
-			evaluateChannel( channel )
-		})
+		// Returned so callers (and tests) can await the whole evaluation.
+		sb.api( 'eval', ( channel ) => evaluateChannel( channel ) )
 
 		sb.onMessage( MESSAGE_HANDLER_PRIORITIES.AI, async msg => {
 			if( msg.author.id === client.user.id )

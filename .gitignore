@@ -1,3 +1,4 @@
+/.crewstead
 /.vscode
 /.vs
 /node_modules
@@ -6,7 +7,7 @@
 /temp
 /.ollama
 tokens*
-ollama-providers.yml
+completion-providers.yml
 package-lock.json
 *.bat
 fend

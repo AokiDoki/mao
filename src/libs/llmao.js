@@ -5,51 +5,124 @@ const fs = require( 'fs' )
 const path = require( 'path' )
 const YAML = require( 'yaml' )
 const { Ollama } = require( 'ollama' )
-const { DB_PATH, MAX_FACTS_PER_USER, MAX_PINNED_FACTS_PER_USER, MAX_FACT_LENGTH, MAX_CHANNEL_SUMMARY_LENGTH } = require( '@/constants/ai' )
+const { OpenAI } = require( 'openai' )
+const {
+	DB_PATH,
+	MODEL_LIST_TIMEOUT_MS,
+	MAX_FACTS_PER_USER,
+	MAX_PINNED_FACTS_PER_USER,
+	MAX_FACT_LENGTH,
+	MAX_CHANNEL_SUMMARY_LENGTH,
+	ENGINES,
+	ENGINE_INVALID,
+	ENGINE_OLLAMA,
+	ENGINE_OPENAI,
+	DEFAULT_ENGINE,
+	DEFAULT_CANONICAL_OPTIONS,
+	OPTION_MAP,
+	LEGACY_OPTION_NAMES,
+} = require( '@/constants/ai' )
+const { root } = require( '@/index' )
 const bakadb = require( '@/instances/bakadb' )
 const formatBytes = require( '@/utils/formatBytes' )
+const { OpenAIStreamAdapter, mapMessages, mapToolCalls, toDoneReason, toReasoningEffort, toResponseFormat, wrapRequestError, isAbort } = require( './openai-stream' )
 
-const PROVIDERS_FILE_PATH = path.resolve( __dirname, '../../ollama-providers.yml' )
+const PROVIDERS_FILE_NAME = 'completion-providers.yml'
+const PROVIDERS_FILE_PATH = path.resolve( root, PROVIDERS_FILE_NAME )
 
-const DEFAULT_OPTIONS = {
-	stop: ["<|eot_id|>", "<|im_end|>"],
-	repeat_penalty: 1.05,
-	frequency_penalty: 0.0,
-	temperature: 0.7,
-	top_p: 0.9,
-	num_predict: 8192,
-	num_ctx: 1024 * 16,
+/** Written above the entries of a generated file, so every field is documented where it is edited. */
+const PROVIDERS_FILE_HEADER = [
+	'# Completion providers: local Ollama, or any OpenAI-compatible cloud API.',
+	'# Gitignored: a cloud entry carries its apiKey.',
+	'#',
+	'# Each top-level key is a provider you switch to with /ai provider set <key>.',
+	'# Fields an entry may carry:',
+	'#   name        display name in `provider list`                (default: the key)',
+	'#   engine      `ollama` or `openai`                           (default: ollama)',
+	'#   host        base URL; required on `openai`                 (default: http://localhost:11434 on ollama)',
+	'#   apiKey      required on `openai`; a Bearer header on ollama (default: none)',
+	'#   default-model       the model a call uses when it names none; required unless the provider has a stored override (default: none)',
+	'#   default-model-list  models shown when the provider cannot be asked      (default: [])',
+	'#   reasoning   send a reasoning request at all; `think` sets the level (default: true)',
+	'#   jsonMode    `json_schema` or `json_object` (downgrades a schema)  (default: json_schema)',
+	'#',
+	'# To add a cloud engine, copy the shape below and fill in host, default-model and apiKey:',
+	'#',
+	'#   gemini:',
+	'#     name: Google AI Studio',
+	'#     engine: openai',
+	'#     host: https://generativelanguage.googleapis.com/v1beta/openai/',
+	'#     default-model: gemini-2.5-flash',
+	'#     apiKey: AIza...',
+	'#',
+	'',
+].join( '\n' )
+
+const OLLAMA_DEFAULT_HOST = 'http://localhost:11434'
+
+/** One list entry in the shape the embed already renders. */
+function toCloudRecord( name ){
+	return { name, model: name, modified_at: null, size: 0, digest: '', details: { parameter_size: null, quantization_level: null } }
+}
+
+/** One of D2's four classes; never the SDK message, which can carry the host (R6). */
+function faultClass( error ){
+	// The SDK's timeout error keeps its class name on the constructor, not on .name.
+	if( error.name === 'APIConnectionTimeoutError' || error.constructor?.name === 'APIConnectionTimeoutError' ) return 'timeout'
+	if( error.name === 'TimeoutError' ) return 'timeout'
+	if( typeof error.status === 'number' ) return `http ${error.status}`
+	return 'unreachable'
+}
+
+/** A provider entry that cannot be used, with a code the commands show. */
+class ProviderConfigError extends Error {
+	constructor( providerKey, code, message ){
+		super( message )
+		this.name = 'ProviderConfigError'
+		this.providerKey = providerKey
+		this.code = code
+	}
 }
 
 class LLMao {
 	constructor(){
-		/** @type {Record<string, Ollama>} */
+		/** @type {Record<string, Ollama | OpenAI>} */
 		this.clients = {}
 		/** @type {Record<string, { name: string, host: string }>} */
 		this.providers = {}
 		this.loadProviders()
 	}
 
+	/** A new file's contents; fields and examples are documented in the file's own header. */
+	static template(){
+		return {
+			default: {
+				name: 'Local Ollama',
+				engine: ENGINE_OLLAMA,
+				host: OLLAMA_DEFAULT_HOST,
+				// The tag a fresh install works against; declared here rather than
+				// hard-coded, so an entry that names no model reports no_model (D1).
+				'default-model': 'llama3.2:3b',
+			},
+		}
+	}
+
 	loadProviders(){
 		if( !fs.existsSync( PROVIDERS_FILE_PATH ) ){
-			const defaultConfig = {
-				default: {
-					name: 'Local Ollama',
-					host: 'http://localhost:11434',
-				},
-			}
-			fs.writeFileSync( PROVIDERS_FILE_PATH, YAML.stringify( defaultConfig ), 'utf8' )
+			const defaultConfig = LLMao.template()
+			fs.writeFileSync( PROVIDERS_FILE_PATH, `${PROVIDERS_FILE_HEADER}${YAML.stringify( defaultConfig )}`, 'utf8' )
 			this.providers = defaultConfig
 		} else {
 			try {
 				const content = fs.readFileSync( PROVIDERS_FILE_PATH, 'utf8' )
 				this.providers = YAML.parse( content ) || {}
 			} catch( err ){
-				console.error( '[LLMao] Error reading ollama-providers.yml:', err )
+				console.error( `[LLMao] Error reading ${PROVIDERS_FILE_NAME}:`, err )
 				this.providers = {
 					default: {
 						name: 'Local Ollama',
-						host: 'http://localhost:11434',
+						host: OLLAMA_DEFAULT_HOST,
+						'default-model': 'llama3.2:3b',
 					},
 				}
 			}
@@ -58,12 +131,75 @@ class LLMao {
 
 	getProviders(){
 		this.loadProviders()
-		return this.providers
+		return Object.fromEntries( Object.keys( this.providers ).map( key => {
+			try {
+				return [ key, this.getProviderConfig( key ) ]
+			} catch( error ){
+				// One broken entry gets its own line instead of failing the whole list.
+				return [ key, { key, name: key, engine: ENGINE_INVALID, host: '-', defaultModel: '', apiKeySet: Boolean( this.getApiKey( key ) ), defaultModelList: [], error: error.message } ]
+			}
+		} ) )
 	}
 
+	/** The masked record for one entry; `getRawProvider` is the only reader of `apiKey`. */
 	getProvider( key ){
-		const providers = this.getProviders()
-		return providers[key] || null
+		return this.getProviderConfig( key )
+	}
+
+	/** The raw YAML entry, key included; never hand this to a command. */
+	getRawProvider( key ){
+		this.loadProviders()
+		return this.providers[key] || null
+	}
+
+	/** The engine an entry speaks; `ollama` when it names none. */
+	getEngine( key ){
+		const entry = this.getRawProvider( key )
+		if( !entry ) throw new ProviderConfigError( key, 'bad_engine', `Provider "${key}" is not in ${PROVIDERS_FILE_NAME}` )
+
+		const engine = entry.engine
+		if( engine === undefined || engine === null ) return DEFAULT_ENGINE
+		if( !ENGINES.includes( engine ) )
+			throw new ProviderConfigError( key, 'bad_engine', `Provider "${key}" has engine "${engine}"; use ${ENGINES.join( ' or ' )}` )
+		return engine
+	}
+
+	/** The entry's key, trimmed; `null` when it has none. Only getClient reads this. */
+	getApiKey( key ){
+		const entry = this.getRawProvider( key )
+		const apiKey = typeof entry?.apiKey === 'string' ? entry.apiKey.trim() : ''
+		return apiKey || null
+	}
+
+	/** An entry resolved for use, without its key. Every fault is raised here. */
+	getProviderConfig( key ){
+		const entry = this.getRawProvider( key )
+		const engine = this.getEngine( key )
+
+		// Flags before the host, so the order is bad_engine -> bad_flag -> no_host ->
+		// no_api_key -> no_model whatever else an entry gets wrong (D10).
+		const reasoning = entry.reasoning === undefined ? true : entry.reasoning
+		if( typeof reasoning !== 'boolean' )
+			throw new ProviderConfigError( key, 'bad_flag', `Provider "${key}" has reasoning "${entry.reasoning}"; use true or false` )
+
+		const jsonMode = entry.jsonMode === undefined ? 'json_schema' : entry.jsonMode
+		if( jsonMode !== 'json_schema' && jsonMode !== 'json_object' )
+			throw new ProviderConfigError( key, 'bad_flag', `Provider "${key}" has jsonMode "${entry.jsonMode}"; use json_schema or json_object` )
+
+		const host = ( typeof entry.host === 'string' ? entry.host.trim() : '' ) || ( engine === ENGINE_OLLAMA ? OLLAMA_DEFAULT_HOST : '' )
+		if( !host ) throw new ProviderConfigError( key, 'no_host', `Provider "${key}" has no host in ${PROVIDERS_FILE_NAME}` )
+
+		return {
+			key,
+			engine,
+			name: entry.name || key,
+			host,
+			defaultModel: typeof entry['default-model'] === 'string' ? entry['default-model'].trim() : '',
+			apiKeySet: Boolean( this.getApiKey( key ) ),
+			defaultModelList: Array.isArray( entry['default-model-list'] ) ? entry['default-model-list'].filter( model => typeof model === 'string' && model.trim() ).map( model => model.trim() ) : [],
+			reasoning,
+			jsonMode,
+		}
 	}
 
 	getCurrentProviderKey(){
@@ -77,45 +213,110 @@ class LLMao {
 		return keys.includes( 'default' ) ? 'default' : ( keys[0] || 'default' )
 	}
 
+	/** The current provider, masked; a broken entry still yields a usable line. */
 	getCurrentProvider(){
 		const key = this.getCurrentProviderKey()
-		return this.getProvider( key ) || { name: 'Default', host: 'http://localhost:11434' }
+
+		try {
+			return this.getProviderConfig( key )
+		} catch( error ){
+			return { key, name: key, engine: ENGINE_INVALID, host: '-', defaultModel: '', apiKeySet: Boolean( this.getApiKey( key ) ), defaultModelList: [], error: error.message }
+		}
 	}
 
 	setProvider( key ){
-		const providers = this.getProviders()
+		if( !this.getRawProvider( key ) )
+			throw new ProviderConfigError( key, 'bad_engine', `Provider "${key}" is not in ${PROVIDERS_FILE_NAME}` )
 
-		if( !providers[key] )
-			throw new Error( `Provider "${key}" does not exist in ollama-providers.yml` )
+		// Resolve the entry before storing it, so a misconfigured provider never
+		// becomes active; the coded error reaches the command's catch.
+		const config = this.getProviderConfig( key )
 
 		bakadb.set( 'ai', 'provider', key )
 		bakadb.save()
+		this.clearClients()
 
-		return providers[key]
+		return config
 	}
 
 	getClient( providerKey ){
 		const key = providerKey || this.getCurrentProviderKey()
 
+		// Validate before the cache lookup, so an entry edited to another engine or
+		// into a fault is reported instead of handing back its old client (T1.11).
+		const config = this.getProviderConfig( key )
+		const apiKey = this.getApiKey( key )
+
+		if( config.engine === ENGINE_OPENAI && !apiKey )
+			throw new ProviderConfigError( key, 'no_api_key', `Provider "${key}" has no apiKey in ${PROVIDERS_FILE_NAME}` )
+
 		if( !this.clients[key] ){
-			const provider = this.getProvider( key )
-			const host = provider ? provider.host : 'http://localhost:11434'
-			this.clients[key] = new Ollama({ host })
+			if( config.engine === ENGINE_OPENAI ){
+				this.clients[key] = new OpenAI({ apiKey, baseURL: config.host, maxRetries: 0 })
+			} else {
+				this.clients[key] = apiKey
+					? new Ollama({ host: config.host, headers: { Authorization: `Bearer ${apiKey}` } })
+					: new Ollama({ host: config.host })
+			}
 		}
 
 		return this.clients[key]
 	}
 
-	// --- Persisted Settings ---
-
-	getDefaultModel(){
-		return bakadb.get( DB_PATH.DEFAULT_MODEL ) || 'llama3.2:3b'
+	clearClients(){
+		this.clients = {}
 	}
 
-	setDefaultModel( model ){
-		bakadb.set( 'ai', 'defaultModel', model )
+	// --- Persisted Settings ---
+
+	/** The model this provider's calls use; a `model` argument on the call still wins. */
+	getDefaultModel( providerKey ){
+		const key = providerKey || this.getCurrentProviderKey()
+		const config = this.getProviderConfig( key )
+		const stored = bakadb.get( DB_PATH.PROVIDER_DEFAULT_MODEL, key )
+
+		if( typeof stored === 'string' && stored.trim() ) return stored.trim()
+		if( config.defaultModel ) return config.defaultModel
+
+		throw new ProviderConfigError( key, 'no_model', `Provider "${key}" has no default-model in ${PROVIDERS_FILE_NAME}` )
+	}
+
+	/** Sets this provider's override, or clears it with `undefined`, and returns what now applies. */
+	setDefaultModel( providerKey, model ){
+		const key = providerKey || this.getCurrentProviderKey()
+		this.getProviderConfig( key )
+
+		const trimmed = typeof model === 'string' ? model.trim() : ''
+		if( trimmed ) bakadb.set( DB_PATH.PROVIDER_DEFAULT_MODEL, key, trimmed )
+		else bakadb.delete( DB_PATH.PROVIDER_DEFAULT_MODEL, key )
+
 		bakadb.save()
-		return model
+		return this.getDefaultModel( key )
+	}
+
+	/** The model ids favourited for one provider; never throws, a bad stored value reads as []. */
+	getFavorites( providerKey ){
+		const key = providerKey || this.getCurrentProviderKey()
+		const stored = bakadb.get( DB_PATH.MODEL_FAVORITES, key )
+		return Array.isArray( stored ) ? stored.filter( id => typeof id === 'string' && id.trim() ).map( id => id.trim() ) : []
+	}
+
+	/** Adds or removes one id for a provider and says which happened. */
+	toggleFavorite( providerKey, id ){
+		const key = providerKey || this.getCurrentProviderKey()
+		this.getProviderConfig( key )                              // an unknown key throws its config fault
+
+		const model = typeof id === 'string' ? id.trim() : ''
+		if( !model ) throw new ProviderConfigError( key, 'no_model_id', 'A model id is required' )
+
+		const favorites = this.getFavorites( key )
+		const existing = favorites.filter( entry => entry !== model )
+		const added = existing.length === favorites.length
+		const next = added ? [ ...favorites, model ] : existing
+
+		bakadb.set( DB_PATH.MODEL_FAVORITES, key, next )
+		bakadb.save()
+		return { added, favorites: next }
 	}
 
 	getSystemPrompt(){
@@ -128,25 +329,87 @@ class LLMao {
 		return prompt
 	}
 
+	/** The option bag under canonical names; a canonical name wins over its legacy twin. */
 	getOptions(){
-		const customOptions = bakadb.get( DB_PATH.OPTIONS ) || {}
-
-		console.log({ ...DEFAULT_OPTIONS, ...customOptions })
-
-		return { ...DEFAULT_OPTIONS, ...customOptions }
+		return { ...DEFAULT_CANONICAL_OPTIONS, ...this.toCanonicalOptions( bakadb.get( DB_PATH.OPTIONS ) || {} ) }
 	}
 
+	/** Write one option, leaving the whole stored bag under canonical names. */
 	setOption( optionKey, value ){
-		const customOptions = bakadb.get( DB_PATH.OPTIONS ) || {}
+		const stored = bakadb.get( DB_PATH.OPTIONS ) || {}
+		const canonical = {}
+
+		// Legacy names first, then canonical ones, so a canonical value wins over
+		// its legacy twin exactly as getOptions() does.
+		for( const [ key, entry ] of Object.entries( stored ) )
+			if( LEGACY_OPTION_NAMES[key] && entry !== undefined && entry !== null )
+				canonical[LEGACY_OPTION_NAMES[key]] = entry
+
+		for( const [ key, entry ] of Object.entries( stored ) )
+			if( !LEGACY_OPTION_NAMES[key] && entry !== undefined && entry !== null )
+				canonical[key] = entry
+
+		const name = LEGACY_OPTION_NAMES[optionKey] || optionKey
 
 		if( value === undefined || value === null )
-			delete customOptions[optionKey]
+			delete canonical[name]
 		else
-			customOptions[optionKey] = value
+			canonical[name] = value
 
-		bakadb.set( 'ai', 'options', customOptions )
+		bakadb.set( DB_PATH.OPTIONS, canonical )
 		bakadb.save()
 		return this.getOptions()
+	}
+
+	/**
+	 * One bag under canonical names: a legacy name becomes its canonical twin, and
+	 * within the bag a canonical value wins over its legacy twin (D4, D5).
+	 */
+	toCanonicalOptions( bag ){
+		const source = bag || {}
+		const canonical = {}
+
+		for( const [ name, value ] of Object.entries( source ) )
+			if( LEGACY_OPTION_NAMES[name] && value !== undefined && value !== null )
+				canonical[LEGACY_OPTION_NAMES[name]] = value
+
+		for( const [ name, value ] of Object.entries( source ) )
+			if( !LEGACY_OPTION_NAMES[name] && value !== undefined && value !== null )
+				canonical[name] = value
+
+		return canonical
+	}
+
+	/**
+	 * The stored bag with a call's own bag laid over it. Each bag is canonicalised
+	 * on its own first, so a call beats storage and, inside one bag, the canonical
+	 * name beats its legacy twin (R3, AC12).
+	 */
+	mergeOptions( options ){
+		return { ...this.getOptions(), ...this.toCanonicalOptions( options ) }
+	}
+
+	/**
+	 * Translate a canonical bag into one engine's wire names. On `ollama`, a name the
+	 * row does not know is forwarded verbatim, as it always was, so a stored `seed`
+	 * or `top_k` still reaches the local engine (G3); a cloud row drops it (D4).
+	 */
+	mapOptions( options, engine ){
+		const map = OPTION_MAP[engine]
+		if( !map ) throw new Error( `No option map for engine "${engine}"` )
+
+		const wire = {}
+
+		for( const [ name, value ] of Object.entries( this.toCanonicalOptions( options ) ) ){
+			const target = map[name]
+
+			if( target )
+				wire[target] = value
+			else if( engine === ENGINE_OLLAMA )
+				wire[name] = value
+		}
+
+		return wire
 	}
 
 	// --- Long-Term Memory ---
@@ -863,6 +1126,9 @@ class LLMao {
 		const stripped = trimmed
 			.replace( /\p{Extended_Pictographic}/gu, '' )
 			.replace( /\p{Regional_Indicator}/gu, '' )
+			// The variation selector and ZWJ are only illegal *combined*; here they are
+			// stripped as separate code points, which is the intent.
+			// eslint-disable-next-line no-misleading-character-class
 			.replace( /[\u{1F3FB}-\u{1F3FF}\uFE0F\u200D]/gu, '' )
 			.replace( /[0-9#*]\uFE0F?\u20E3/gu, '' )
 			.replace( /:[a-z][a-z0-9_+-]*:/gi, '' )
@@ -1130,55 +1396,164 @@ class LLMao {
 	 * @param { import('ollama').ChatRequest & { stream?: false; providerKey: string; } } params
 	 * @return { Promise<import('ollama').ChatResponse> }
 	 */
-	async chat({ model, messages, stream, think, options, providerKey, format }){
-		const ollamaClient = this.getClient( providerKey )
-		model ||= this.getDefaultModel()
-		options = { ...this.getOptions(), ...( options || {} ) }
+	/** The model a call runs on: the call's own name, else this provider's default (D1). */
+	resolveModel( model, config ){
+		return model || this.getDefaultModel( config.key )
+	}
 
-		return ollamaClient.chat({
-			model,
-			messages,
+	async chat({ model, messages, stream, think, options, providerKey, format, tools, signal }){
+		const config = this.getProviderConfig( providerKey || this.getCurrentProviderKey() )
+		const client = this.getClient( providerKey )
+		const merged = this.mergeOptions( options )
+
+		if( config.engine === ENGINE_OLLAMA )
+			return client.chat({
+				model: this.resolveModel( model, config ),
+				messages,
+				stream,
+				think,
+				format,
+				options: this.mapOptions( merged, ENGINE_OLLAMA ),
+				// Only sent when the caller has tools: an empty array changes how
+				// some models behave, so it is left out entirely (S4).
+				...( Array.isArray( tools ) && tools.length && { tools } ),
+				// The planning pass bounds itself with an AbortSignal; without
+				// forwarding it the bound would only cut the wait, not the call.
+				...( signal && { signal } ),
+			})
+
+		const modelName = this.resolveModel( model, config )
+		const effort = toReasoningEffort( think, config )
+		const responseFormat = toResponseFormat( format, config )
+		const request = {
+			model: modelName,
+			messages: mapMessages( messages ),
 			stream,
-			think,
-			format,
-			options,
-		})
+			...this.mapOptions( merged, ENGINE_OPENAI ),
+			...( effort && { reasoning_effort: effort } ),
+			...( Array.isArray( tools ) && tools.length && { tools, tool_choice: 'auto' } ),
+			...( responseFormat && { response_format: responseFormat } ),
+		}
+
+		let completion
+
+		try {
+			completion = await client.chat.completions.create( request, { signal } )
+		} catch( error ){
+			if( isAbort( error ) ) throw error
+			// One wrapper for the call and for a mid-stream failure (T3).
+			throw wrapRequestError( error, config )
+		}
+
+		if( stream ) return new OpenAIStreamAdapter( completion, config )
+
+		const choice = completion.choices?.[0]
+
+		return {
+			message: {
+				content: choice?.message?.content ?? '',
+				thinking: choice?.message?.reasoning ?? '',
+				tool_calls: mapToolCalls( choice?.message?.tool_calls ),
+			},
+			done_reason: toDoneReason( choice?.finish_reason ),
+		}
 	}
 
 	async generate({ model, prompt, stream, options, keep_alive, providerKey }){
+		const key = providerKey || this.getCurrentProviderKey()
+		// Before any config check: a cloud entry cannot generate at all, so a
+		// missing key or host must not mask that (D10 step 1).
+		this.assertSupported( 'generate', key )
+
+		// getClient validates the entry itself, so no second getProviderConfig call.
 		const client = this.getClient( providerKey )
-		const modelToUse = model || this.getDefaultModel()
-		const mergedOptions = { ...this.getOptions(), ...( options || {} ) }
+		const mergedOptions = this.mergeOptions( options )
 
 		return client.generate({
-			model: modelToUse,
+			model: model || this.getDefaultModel( key ),
 			prompt,
 			stream,
 			keep_alive,
-			options: mergedOptions,
+			options: this.mapOptions( mergedOptions, ENGINE_OLLAMA ),
 		})
 	}
 
+	/** Refuse a call a cloud engine cannot answer, naming the operation. */
+	assertSupported( operation, key ){
+		if( this.getEngine( key ) === ENGINE_OLLAMA ) return
+		throw new ProviderConfigError( key, 'unsupported', `Provider "${key}" does not support ${operation}; switch to an ollama provider` )
+	}
+
 	async list( providerKey ){
-		return this.getClient( providerKey ).list()
+		const key = providerKey || this.getCurrentProviderKey()
+		const engine = this.getEngine( key )
+		if( engine === ENGINE_OLLAMA ) return this.getClient( key ).list()
+
+		const config = this.getProviderConfig( key )   // a broken entry throws here (E4)
+		if( !config.apiKeySet ) return this.fallbackModels( config, 'no key' )
+
+		try {
+			// One argument: this SDK's models.list( options ) drops a second one, so the bound must live in options.
+			const page = await this.getClient( key ).models.list( { timeout: MODEL_LIST_TIMEOUT_MS } )
+			const ids = [ ...new Set(
+				( Array.isArray( page?.data ) ? page.data : [] )
+					.map( item => ( typeof item?.id === 'string' ? item.id.trim() : '' ) )
+					.filter( Boolean )
+			) ]
+
+			if( ids.length === 0 ) return this.fallbackModels( config )   // nothing usable, no fault (E2)
+			return { models: ids.map( toCloudRecord ), source: 'provider' }
+		} catch( error ){
+			if( error instanceof ProviderConfigError ) throw error
+			return this.fallbackModels( config, faultClass( error ) )
+		}
+	}
+
+	/** The entry's own names, as a list reply that says where it came from. */
+	fallbackModels( config, fault ){
+		const names = config.defaultModelList.length ? config.defaultModelList : ( config.defaultModel ? [ config.defaultModel ] : [] )
+		const reply = { models: names.map( toCloudRecord ), source: 'config' }
+		if( fault ) reply.fault = fault
+		return reply
 	}
 
 	async ps( providerKey ){
-		return this.getClient( providerKey ).ps()
+		const key = providerKey || this.getCurrentProviderKey()
+		this.assertSupported( 'ps', key )
+		return this.getClient( key ).ps()
 	}
 
-	async show({ model }, providerKey ){
-		const modelToUse = model || this.getDefaultModel()
-		return this.getClient( providerKey ).show({ model: modelToUse })
+	async show({ model } = {}, providerKey ){
+		const config = this.getProviderConfig( providerKey || this.getCurrentProviderKey() )
+		if( config.engine === ENGINE_OLLAMA )
+			return this.getClient( config.key ).show({ model: model || this.getDefaultModel( config.key ) })
+
+		if( !this.getApiKey( config.key ) )
+			throw new ProviderConfigError( config.key, 'no_api_key', `Provider "${config.key}" has no apiKey in ${PROVIDERS_FILE_NAME}` )
+
+		return {
+			model: this.resolveModel( model, config ),
+			details: { family: 'cloud', parameter_size: null, quantization_level: null },
+			model_info: {},
+			capabilities: ['completion', 'tools'],
+		}
 	}
 
 	async pull({ model, stream }, providerKey ){
-		return this.getClient( providerKey ).pull({ model, stream })
+		const key = providerKey || this.getCurrentProviderKey()
+		this.assertSupported( 'pull', key )
+		return this.getClient( key ).pull({ model, stream })
 	}
 
 	async delete({ model }, providerKey ){
-		return this.getClient( providerKey ).delete({ model })
+		const key = providerKey || this.getCurrentProviderKey()
+		this.assertSupported( 'delete', key )
+		return this.getClient( key ).delete({ model })
 	}
 }
 
-module.exports = new LLMao()
+const llmao = new LLMao()
+
+llmao.ProviderConfigError = ProviderConfigError
+
+module.exports = llmao

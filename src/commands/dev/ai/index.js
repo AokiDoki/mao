@@ -4,6 +4,7 @@ require = global.alias( require )
 module.exports = {
 	init({ addCommand }){
 		const LLMao = require( '@/libs/llmao' )
+		const formatModelList = require( './model-list' )
 		const Embed = require( '@/utils/Embed' )
 		const processing = require( '@/utils/processing' )
 		const formatBytes = require( '@/utils/formatBytes' )
@@ -11,6 +12,7 @@ module.exports = {
 			THINK_LEVELS,
 			THINKING_MESSAGE_OPTIONS,
 			RESPONDING_MESSAGE_OPTIONS,
+			ENGINE_OPENAI,
 		} = require( '@/constants/ai' )
 
 		function parseThink( val ){
@@ -48,10 +50,11 @@ module.exports = {
 				[`model`, `<model_name>`, `model to use for chat`],
 				[`think`, `<level>`, `thinking level ('high', 'medium', 'low', true, false)`],
 				[`temperature`, `<val>`, `temperature parameter for generation`],
-				[`top_p`, `<val>`, `top_p parameter`],
-				[`repeat_penalty`, `<val>`, `repeat penalty parameter`],
-				[`num_predict`, `<val>`, `max tokens to predict`],
-				[`provider`, `<key>`, `ollama provider key to use`],
+				[[`topP`, `top_p`], `<val>`, `top_p parameter`],
+				[[`repeatPenalty`, `repeat_penalty`], `<val>`, `repeat penalty parameter`],
+				[[`maxTokens`, `num_predict`], `<val>`, `max tokens to predict`],
+				[[`contextWindow`, `num_ctx`], `<val>`, `context window size`],
+				[`provider`, `<key>`, `provider key to use`],
 			],
 			async callback({ args, session }){
 				const prompt = args.join( ' ' ).trim()
@@ -61,7 +64,7 @@ module.exports = {
 
 				const model = args.flags.model?.specified
 					? args.flags.model[0]
-					: LLMao.getDefaultModel()
+					: undefined
 
 				const providerKey = args.flags.provider?.specified
 					? args.flags.provider[0]
@@ -79,28 +82,35 @@ module.exports = {
 						customOptions.temperature = temp
 				}
 
-				if( args.flags.top_p?.specified ){
-					const topP = parseFloat( args.flags.top_p[0] )
+				// Flag ids are lowercased by CommandFlag, so `args.flags` is keyed
+				// `topp`, not `topP`. The option names stay canonical.
+				if( args.flags.topp?.specified ){
+					const topP = parseFloat( args.flags.topp[0] )
 					if( !isNaN( topP ) )
-						customOptions.top_p = topP
+						customOptions.topP = topP
 				}
 
-				if( args.flags.repeat_penalty?.specified ){
-					const rp = parseFloat( args.flags.repeat_penalty[0] )
+				if( args.flags.repeatpenalty?.specified ){
+					const rp = parseFloat( args.flags.repeatpenalty[0] )
 					if( !isNaN( rp ) )
-						customOptions.repeat_penalty = rp
+						customOptions.repeatPenalty = rp
 				}
 
-				if( args.flags.num_predict?.specified ){
-					const np = parseInt( args.flags.num_predict[0] )
+				if( args.flags.maxtokens?.specified ){
+					const np = parseInt( args.flags.maxtokens[0] )
 					if( !isNaN( np ) )
-						customOptions.num_predict = np
+						customOptions.maxTokens = np
+				}
+
+				if( args.flags.contextwindow?.specified ){
+					const nc = parseInt( args.flags.contextwindow[0] )
+					if( !isNaN( nc ) )
+						customOptions.contextWindow = nc
 				}
 
 				session.update( processing( `-# thinking...` ) )
 
 				try {
-					// Notice: Chatting via command uses NO system prompt as requested!
 					const response = await LLMao.chat({
 						model,
 						messages: [{ role: 'user', content: prompt }],
@@ -131,23 +141,23 @@ module.exports = {
 						? lastUpdatePromise
 						: session.update( 'No response received.' )
 				} catch( error ){
-					return session.update( `Error chatting with model \`${model}\`: ${error.message || error}` )
+					return session.update( `Error chatting with model \`${model || 'the provider model'}\`: ${error.message || error}` )
 				}
 			},
 		})
 
-		// --- OLLAMA PROVIDERS COMMAND ---
+		// --- PROVIDERS COMMAND ---
 		const providerCmd = root.addSubcommand({
 			aliases: 'provider providers',
-			description: 'manages statically defined Ollama providers from ollama-providers.yml',
+			description: 'manages statically defined providers from completion-providers.yml',
 		})
 
 		providerCmd.addSubcommand({
 			aliases: 'list ls',
 			description: {
-				single: 'lists all statically defined Ollama providers',
+				single: 'lists all statically defined providers',
 				usages: [
-					['lists providers from ollama-providers.yml'],
+					['lists providers from completion-providers.yml'],
 				],
 			},
 			async callback({ session }){
@@ -156,16 +166,21 @@ module.exports = {
 				const keys = Object.keys( providers )
 
 				if( keys.length === 0 )
-					return session.update( 'No providers defined in `ollama-providers.yml`.' )
+					return session.update( 'No providers defined in `completion-providers.yml`.' )
 
 				const list = keys.map( key => {
 					const p = providers[key]
 					const isCurrent = key === currentKey ? ' ⭐ (current)' : ''
-					return `• \`${key}\` - **${p.name || key}** (${p.host})${isCurrent}`
+
+					if( p.error )
+						return `• \`${key}\` - **${p.name}** ⚠️ ${p.error}${isCurrent}`
+
+					const keyState = p.engine === ENGINE_OPENAI ? ( p.apiKeySet ? ' · apiKey set' : ' · apiKey missing' ) : ''
+					return `• \`${key}\` - **${p.name}** [${p.engine}] (${p.host})${keyState}${isCurrent}`
 				}).join( '\n' )
 
 				return session.update( Embed()
-					.setTitle( 'Ollama Providers' )
+					.setTitle( 'LLM Providers' )
 					.setDescription( list )
 				)
 			},
@@ -174,7 +189,7 @@ module.exports = {
 		providerCmd.addSubcommand({
 			aliases: 'set switch use',
 			description: {
-				single: 'changes current active Ollama provider',
+				single: 'changes current active provider',
 				usages: [
 					['<key>', 'sets active provider to $1'],
 				],
@@ -187,7 +202,7 @@ module.exports = {
 
 				try {
 					const provider = LLMao.setProvider( key )
-					return session.update( `Switched active Ollama provider to: \`${key}\` (${provider.name || key} - ${provider.host})` )
+					return session.update( `Switched active provider to: \`${key}\` (${provider.name || key} - ${provider.engine} - ${provider.host})` )
 				} catch( error ){
 					return session.update( `Failed to set provider: ${error.message || error}` )
 				}
@@ -197,22 +212,33 @@ module.exports = {
 		providerCmd.addSubcommand({
 			aliases: 'current info',
 			description: {
-				single: 'shows info about current active Ollama provider',
+				single: 'shows info about current active provider',
 				usages: [
 					['shows current provider'],
 				],
 			},
 			async callback({ session }){
 				const key = LLMao.getCurrentProviderKey()
-				const provider = LLMao.getCurrentProvider()
 
-				return session.update( Embed()
-					.setTitle( `Current Ollama Provider: ${key}` )
-					.addFields(
-						{ name: 'Name', value: provider.name || key, inline: true },
-						{ name: 'Host', value: provider.host, inline: true },
+				try {
+					const provider = LLMao.getProviderConfig( key )
+					const defaultModel = ( () => {
+						try { return LLMao.getDefaultModel( key ) } catch { return null }
+					} )()
+
+					return session.update( Embed()
+						.setTitle( `Current Provider: ${key}` )
+						.addFields(
+							{ name: 'Name', value: provider.name, inline: true },
+							{ name: 'Engine', value: provider.engine, inline: true },
+							{ name: 'Host', value: provider.host, inline: true },
+							{ name: 'Model', value: defaultModel ? `\`${defaultModel}\`${provider.engine === ENGINE_OPENAI ? '' : ' (default)'}` : 'not set', inline: true },
+							{ name: 'API Key', value: provider.engine === ENGINE_OPENAI ? ( provider.apiKeySet ? 'set' : 'missing' ) : 'not required', inline: true },
+						)
 					)
-				)
+				} catch( error ){
+					return session.update( `Provider \`${key}\` is misconfigured: ${error.message || error}` )
+				}
 			},
 		})
 
@@ -232,10 +258,23 @@ module.exports = {
 			},
 			async callback({ session }){
 				const providerKey = LLMao.getCurrentProviderKey()
-				const provider = LLMao.getCurrentProvider()
-				const defaultModel = LLMao.getDefaultModel()
+				const defaultModel = ( () => {
+					try { return LLMao.getDefaultModel( providerKey ) } catch { return null }
+				} )()
 				const options = LLMao.getOptions()
-				const systemPrompt = LLMao.getSystemPrompt()
+				const systemPrompt = LLMao.getSystemPrompt() || ''
+
+				let provider
+
+				try {
+					provider = LLMao.getProviderConfig( providerKey )
+				} catch( error ){
+					provider = { name: providerKey, engine: 'invalid', host: '-', defaultModel: '', apiKeySet: false, error: error.message }
+				}
+
+				const providerValue = provider.error
+					? `\`${providerKey}\` ⚠️ ${provider.error}`
+					: `\`${providerKey}\` [${provider.engine}] (${provider.host})`
 
 				const optionsStr = Object.entries( options )
 					.map( ([k, v]) => `• \`${k}\`: ${Array.isArray(v) ? JSON.stringify(v) : v}` )
@@ -248,8 +287,9 @@ module.exports = {
 				const embed = Embed()
 					.setTitle( 'LLMao Persisted Settings' )
 					.addFields(
-						{ name: 'Active Provider', value: `\`${providerKey}\` (${provider.host})`, inline: true },
-						{ name: 'Default Model', value: `\`${defaultModel}\``, inline: true },
+						{ name: 'Active Provider', value: providerValue, inline: true },
+						{ name: 'Engine Model', value: provider.error ? '-' : ( provider.engine === ENGINE_OPENAI ? ( provider.defaultModel ? `\`${provider.defaultModel}\`` : 'not set' ) : 'n/a (uses Default Model)' ), inline: true },
+						{ name: 'Default Model', value: defaultModel ? `\`${defaultModel}\`` : 'not set', inline: true },
 						{ name: 'Generation Options', value: optionsStr || 'Default' },
 						{ name: 'System Prompt', value: '```\n' + promptPreview + '\n```' },
 					)
@@ -261,22 +301,35 @@ module.exports = {
 		settingsCmd.addSubcommand({
 			aliases: 'model default-model',
 			description: {
-				single: 'gets or sets default model',
+				single: 'gets or sets the default model of a provider',
 				usages: [
-					['gets default model'],
-					['<model>', 'sets default model to $1'],
+					['gets this provider\'s default model'],
+					['<model>', 'sets this provider\'s default model to $1'],
+					['reset', 'clears the override, so the yml default-model applies again'],
 				],
 			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+			],
 			async callback({ args, session }){
+				const key = args.flags.provider.specified ? args.flags.provider[0] : LLMao.getCurrentProviderKey()
 				const model = args[0]
 
-				if( model ){
-					LLMao.setDefaultModel( model )
-					return session.update( `Default model set to: \`${model}\`` )
-				}
+				try {
+					if( model === 'reset' ){
+						const current = LLMao.setDefaultModel( key, undefined )
+						return session.update( `Cleared the default for \`${key}\`, now \`${current}\`` )
+					}
 
-				const current = LLMao.getDefaultModel()
-				return session.update( `Current default model: \`${current}\`` )
+					if( model ){
+						const current = LLMao.setDefaultModel( key, model )
+						return session.update( `Default model for \`${key}\` set to: \`${current}\`` )
+					}
+
+					return session.update( `Current default model for \`${key}\`: \`${LLMao.getDefaultModel( key )}\`` )
+				} catch( error ){
+					return session.update( `Failed to read or set the default model: ${error.message || error}` )
+				}
 			},
 		})
 
@@ -319,7 +372,7 @@ module.exports = {
 				const valRaw = args[1]
 
 				if( !key )
-					return session.update( 'Please specify an option key (e.g. `temperature`, `num_predict`, `repeat_penalty`).' )
+					return session.update( 'Please specify an option key (e.g. `temperature`, `maxTokens`, `repeatPenalty`).' )
 
 				if( valRaw === undefined ){
 					const opts = LLMao.getOptions()
@@ -353,39 +406,38 @@ module.exports = {
 		ollamaCmd.addSubcommand({
 			aliases: 'list ls',
 			description: {
-				single: 'lists available local Ollama models for current provider',
+				single: 'lists the models of a provider, favourites first',
 				usages: [
-					['lists local models'],
+					['lists this provider\'s favourites'],
+					['--all', 'shows every model the provider has'],
 				],
 			},
 			flags: [
 				[`provider`, `<key>`, `provider key`],
+				[ 'all', 'show every available model, not only favourites' ],
 			],
 			async callback({ args, session }){
-				const providerKey = args.flags.provider?.specified ? args.flags.provider[0] : undefined
+				const providerKey = args.flags.provider.specified ? args.flags.provider[0] : undefined
+				const all = args.flags.all.specified
 
 				try {
-					const { models } = await LLMao.list( providerKey )
+					await session.update( processing( 'Fetching models...' ) )
 
-					if( !models || models.length === 0 )
-						return session.update( 'No local models found.' )
+					const { models, source, fault } = await LLMao.list( providerKey )
+					const key = providerKey || LLMao.getCurrentProviderKey()
+					const favorites = LLMao.getFavorites( key )
 
-					const defaultModel = LLMao.getDefaultModel()
+					let defaultModel = null
+					try { defaultModel = LLMao.getDefaultModel( key ) } catch { /* no default: nothing is starred */ }
 
-					const list = models.map( m => {
-						const isDefault = ( m.name === defaultModel || m.model === defaultModel ) ? ' ⭐ (default)' : ''
-						const size = formatBytes( m.size )
-						const details = m.details ? ` (${m.details.parameter_size || ''} ${m.details.quantization_level || ''})`.trim() : ''
+					const { title, body, footer } = formatModelList({
+						key, models, favorites, defaultModel, source, fault, all,
+					})
 
-						return `• \`${m.name}\` - ${size}${details ? ' ' + details : ''}${isDefault}`
-					}).join( '\n' )
+					const embed = Embed().setTitle( title ).setDescription( body )
+					if( footer ) embed.setFooter({ text: footer })
 
-					const currentP = providerKey || LLMao.getCurrentProviderKey()
-
-					return session.update( Embed()
-						.setTitle( `Local Ollama Models (${currentP})` )
-						.setDescription( list )
-					)
+					return session.update( embed )
 				} catch( error ){
 					return session.update( `Failed to list models: ${error.message || error}` )
 				}
@@ -481,8 +533,12 @@ module.exports = {
 				[`provider`, `<key>`, `provider key`],
 			],
 			async callback({ args, session }){
-				const modelName = args[0] || LLMao.getDefaultModel()
 				const providerKey = args.flags.provider?.specified ? args.flags.provider[0] : undefined
+
+				let modelName = args[0]
+				if( !modelName ){
+					try { modelName = LLMao.getDefaultModel( providerKey ) } catch { modelName = null }
+				}
 
 				if( !modelName )
 					return session.update( this.help )
@@ -516,6 +572,36 @@ module.exports = {
 					return session.update( embed )
 				} catch( error ){
 					return session.update( `Failed to show model \`${modelName}\`: ${error.message || error}` )
+				}
+			},
+		})
+
+		ollamaCmd.addSubcommand({
+			aliases: 'favorite favourite fav',
+			description: {
+				single: "adds or removes a model from this provider's favourites",
+				usages: [
+					['<model>', 'toggles $1 in the favourites of this provider'],
+				],
+			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+			],
+			async callback({ args, session }){
+				const key = args.flags.provider.specified ? args.flags.provider[0] : LLMao.getCurrentProviderKey()
+				const model = ( args[0] || '' ).trim()
+
+				if( !model )
+					return session.update( 'Which model? Use `ai ollama favorite <model>`.' )
+
+				try {
+					const { added, favorites } = LLMao.toggleFavorite( key, model )
+
+					return session.update( added
+						? `Added \`${model}\` to the favourites of \`${key}\` (${favorites.length} total)`
+						: `Removed \`${model}\` from the favourites of \`${key}\` (${favorites.length} total)` )
+				} catch( error ){
+					return session.update( `Failed to change the favourites: ${error.message || error}` )
 				}
 			},
 		})
@@ -599,22 +685,35 @@ module.exports = {
 		ollamaCmd.addSubcommand({
 			aliases: 'default set-default model',
 			description: {
-				single: 'gets or sets the default model',
+				single: 'gets or sets the default model of a provider',
 				usages: [
-					['gets current default model'],
-					['<model>', 'sets default model to $1'],
+					['gets this provider\'s default model'],
+					['<model>', 'sets this provider\'s default model to $1'],
+					['reset', 'clears the override, so the yml default-model applies again'],
 				],
 			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+			],
 			async callback({ args, session }){
+				const key = args.flags.provider.specified ? args.flags.provider[0] : LLMao.getCurrentProviderKey()
 				const model = args[0]
 
-				if( model ){
-					LLMao.setDefaultModel( model )
-					return session.update( `Default model set to: \`${model}\`` )
-				}
+				try {
+					if( model === 'reset' ){
+						const current = LLMao.setDefaultModel( key, undefined )
+						return session.update( `Cleared the default for \`${key}\`, now \`${current}\`` )
+					}
 
-				const current = LLMao.getDefaultModel()
-				return session.update( `Current default model: \`${current}\`` )
+					if( model ){
+						const current = LLMao.setDefaultModel( key, model )
+						return session.update( `Default model for \`${key}\` set to: \`${current}\`` )
+					}
+
+					return session.update( `Current default model for \`${key}\`: \`${LLMao.getDefaultModel( key )}\`` )
+				} catch( error ){
+					return session.update( `Failed to read or set the default model: ${error.message || error}` )
+				}
 			},
 		})
 	}, // init

@@ -200,7 +200,7 @@ class SegmentedTTLQueue {
 				this.gcTimeout = null;
 				this.gcScheduledFor = null;
 				this.purgeExpired();
-			}, delay);
+			}, delay).unref();
 		}
 	}
 

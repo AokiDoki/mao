@@ -219,7 +219,7 @@ module.exports = {
 							}
 
 							async function getContent( post ){
-								minDelay = new Promise( resolve => setTimeout( resolve, delay ) )
+								minDelay = new Promise( resolve => setTimeout( resolve, delay ).unref() )
 								post = await post
 
 								if( !( daily.history instanceof Array ) )

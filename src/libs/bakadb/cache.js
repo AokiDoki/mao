@@ -32,7 +32,7 @@ class BakaCache {
 		// Schedule TTL queue hydrating from persistent DB on boot
 		this.scheduledHydration = setTimeout(() => {
 			this._regenerateTTLQueue();
-		}, HYDRATION_DELAY);
+		}, HYDRATION_DELAY).unref();
 	}
 
 	/**

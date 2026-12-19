@@ -244,7 +244,7 @@ class ResponseWaiter {
 				ResponseWaiter.collectGarbage = false
 				ResponseWaiter.waiters = ResponseWaiter.waiters.filter( w => !w.finished )
 			}
-		}, 228 )
+		}, 228 ).unref()
 	}
 
 	static find( user, channel ){

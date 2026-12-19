@@ -3,7 +3,7 @@
 /.vs
 /node_modules
 /bdb
-/test
+/dev
 /temp
 /.ollama
 tokens*

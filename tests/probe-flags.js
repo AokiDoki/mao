@@ -1,0 +1,7 @@
+﻿const { Command, ArgumentParser } = require( '../src/libs/command-manager.js' )
+const cmd = new Command({ aliases: 'ai chat', flags: [ [[ 'maxTokens', 'num_predict' ], '<val>', 'x'] ], cm: {} })
+const a = ArgumentParser.new( 'hi --num_predict 10 --maxTokens 20', cmd )
+const b = ArgumentParser.new( 'hi --maxTokens 20 --num_predict 10', cmd )
+console.log( 'num_predict first:', JSON.stringify( a.flags.maxtokens ) )
+console.log( 'maxTokens first:  ', JSON.stringify( b.flags.maxtokens ) )
+console.log( 'type:', typeof a.flags.maxtokens[0] )

@@ -55,7 +55,7 @@ class TempCache extends Map {
 				const deletedEntry = this.globalCache.shift()
 				deletedEntry.cache.delete( deletedEntry.key )
 			}
-		}, 60e3 )
+		}, 60e3 ).unref()
 	}
 
 	constructor( cacheTimeout ){

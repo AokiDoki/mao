@@ -242,6 +242,152 @@ module.exports = {
 			},
 		})
 
+		// --- PROVIDER MODELS: get / set / list / fav ---
+		const modelCmd = providerCmd.addSubcommand({
+			aliases: 'model models',
+			description: 'reads and changes the models of a provider, on either engine',
+		})
+
+		/** The provider a model subcommand acts on: its `--provider`, else the current one. */
+		const modelProviderKey = args => ( args.flags.provider?.specified ? args.flags.provider[0] : LLMao.getCurrentProviderKey() )
+
+		modelCmd.addSubcommand({
+			aliases: 'get show',
+			description: {
+				single: 'shows the model a provider uses',
+				usages: [
+					['shows this provider\'s default model'],
+					['--provider', '<key>', 'shows the default model of $2'],
+				],
+			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+			],
+			async callback({ args, session }){
+				const key = modelProviderKey( args )
+
+				try {
+					const model = LLMao.getDefaultModel( key )
+					return session.update( `Default model for \`${key}\`: \`${model}\`` )
+				} catch( error ){
+					return session.update( `Provider \`${key}\` has no default model: ${error.message || error}` )
+				}
+			},
+		})
+
+		modelCmd.addSubcommand({
+			aliases: 'set use',
+			description: {
+				single: 'sets the model a provider uses, checked against the provider\'s list',
+				usages: [
+					['<model>', 'sets this provider\'s model to $1'],
+					['<model> --force', 'sets $1 even though the provider does not list it'],
+					['reset', 'clears the override, so the yml default-model applies again'],
+				],
+			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+				[ 'force', 'set the model even when the provider does not list it' ],
+			],
+			async callback({ args, session }){
+				const key = modelProviderKey( args )
+				const model = ( args[0] || '' ).trim()
+				const force = args.flags.force.specified
+
+				try {
+					if( model === 'reset' ){
+						const current = await LLMao.setDefaultModel( key, undefined )
+						return session.update( `Cleared the model for \`${key}\`, now \`${current}\`` )
+					}
+
+					if( !model )
+						return session.update( 'Which model? Use `ai provider model set <model>`.' )
+
+					const current = await LLMao.setDefaultModel( key, model, { force } )
+					return session.update( `Model for \`${key}\` set to: \`${current}\`` )
+				} catch( error ){
+					return session.update( `Failed to set the model: ${error.message || error}` )
+				}
+			},
+		})
+
+		modelCmd.addSubcommand({
+			aliases: 'list ls all',
+			description: {
+				single: 'lists the models of a provider, favourites first, on either engine',
+				usages: [
+					['lists this provider\'s favourites'],
+					['--all', 'shows every model the provider has'],
+					['--provider', '<key>', 'lists the models of $2'],
+				],
+			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+				[ 'all', 'show every available model, not only favourites' ],
+			],
+			async callback({ args, session }){
+				// A bare `--all` on the group is read as the listing.
+				const providerKey = args.flags.provider.specified ? args.flags.provider[0] : undefined
+				const all = args.flags.all.specified
+
+				try {
+					await session.update( processing( 'Fetching models...' ) )
+
+					const { models, source, fault } = await LLMao.list( providerKey )
+					const key = providerKey || LLMao.getCurrentProviderKey()
+					const favorites = LLMao.getFavorites( key )
+
+					let defaultModel = null
+					try { defaultModel = LLMao.getDefaultModel( key ) } catch { /* no default: nothing is starred */ }
+
+					const { title, body, footer } = formatModelList({
+						key, models, favorites, defaultModel, source, fault, all,
+					})
+
+					const embed = Embed().setTitle( title ).setDescription( body )
+					if( footer ) embed.setFooter({ text: footer })
+
+					return session.update( embed )
+				} catch( error ){
+					return session.update( `Failed to list models: ${error.message || error}` )
+				}
+			},
+		})
+
+		modelCmd.addSubcommand({
+			aliases: 'fav favorite favourite',
+			description: {
+				single: "adds or removes models from this provider's favourites, one or many at once",
+				usages: [
+					['<model...>', 'toggles each of $1 in the favourites of this provider'],
+					['--provider', '<key>', 'changes the favourites of $2'],
+				],
+			},
+			flags: [
+				[`provider`, `<key>`, `provider key`],
+			],
+			async callback({ args, session }){
+				const key = modelProviderKey( args )
+				const ids = args.map( arg => arg.trim() ).filter( Boolean )
+
+				if( ids.length === 0 )
+					return session.update( 'Which model? Use `ai provider model fav <model> [<model>...]`.' )
+
+				try {
+					const { added, removed, favorites } = LLMao.toggleFavorites( key, ids )
+
+					const parts = [
+						added.length && `Added ${added.map( id => `\`${id}\`` ).join( ', ' )}`,
+						removed.length && `Removed ${removed.map( id => `\`${id}\`` ).join( ', ' )}`,
+					].filter( Boolean )
+
+					return session.update( `${parts.join( '; ' )} — \`${key}\` has ${favorites.length} favourite${favorites.length === 1 ? '' : 's'}` )
+				} catch( error ){
+					return session.update( `Failed to change the favourites: ${error.message || error}` )
+				}
+			},
+		})
+
 		// --- LLMAO SETTINGS COMMAND ---
 		const settingsCmd = root.addSubcommand({
 			aliases: 'settings config cfg',
@@ -317,12 +463,12 @@ module.exports = {
 
 				try {
 					if( model === 'reset' ){
-						const current = LLMao.setDefaultModel( key, undefined )
+						const current = await LLMao.setDefaultModel( key, undefined )
 						return session.update( `Cleared the default for \`${key}\`, now \`${current}\`` )
 					}
 
 					if( model ){
-						const current = LLMao.setDefaultModel( key, model )
+						const current = await LLMao.setDefaultModel( key, model )
 						return session.update( `Default model for \`${key}\` set to: \`${current}\`` )
 					}
 
@@ -401,47 +547,6 @@ module.exports = {
 		const ollamaCmd = root.addSubcommand({
 			aliases: 'ollama',
 			description: 'manages in-provider Ollama models and tasks',
-		})
-
-		ollamaCmd.addSubcommand({
-			aliases: 'list ls',
-			description: {
-				single: 'lists the models of a provider, favourites first',
-				usages: [
-					['lists this provider\'s favourites'],
-					['--all', 'shows every model the provider has'],
-				],
-			},
-			flags: [
-				[`provider`, `<key>`, `provider key`],
-				[ 'all', 'show every available model, not only favourites' ],
-			],
-			async callback({ args, session }){
-				const providerKey = args.flags.provider.specified ? args.flags.provider[0] : undefined
-				const all = args.flags.all.specified
-
-				try {
-					await session.update( processing( 'Fetching models...' ) )
-
-					const { models, source, fault } = await LLMao.list( providerKey )
-					const key = providerKey || LLMao.getCurrentProviderKey()
-					const favorites = LLMao.getFavorites( key )
-
-					let defaultModel = null
-					try { defaultModel = LLMao.getDefaultModel( key ) } catch { /* no default: nothing is starred */ }
-
-					const { title, body, footer } = formatModelList({
-						key, models, favorites, defaultModel, source, fault, all,
-					})
-
-					const embed = Embed().setTitle( title ).setDescription( body )
-					if( footer ) embed.setFooter({ text: footer })
-
-					return session.update( embed )
-				} catch( error ){
-					return session.update( `Failed to list models: ${error.message || error}` )
-				}
-			},
 		})
 
 		ollamaCmd.addSubcommand({
@@ -577,36 +682,6 @@ module.exports = {
 		})
 
 		ollamaCmd.addSubcommand({
-			aliases: 'favorite favourite fav',
-			description: {
-				single: "adds or removes a model from this provider's favourites",
-				usages: [
-					['<model>', 'toggles $1 in the favourites of this provider'],
-				],
-			},
-			flags: [
-				[`provider`, `<key>`, `provider key`],
-			],
-			async callback({ args, session }){
-				const key = args.flags.provider.specified ? args.flags.provider[0] : LLMao.getCurrentProviderKey()
-				const model = ( args[0] || '' ).trim()
-
-				if( !model )
-					return session.update( 'Which model? Use `ai ollama favorite <model>`.' )
-
-				try {
-					const { added, favorites } = LLMao.toggleFavorite( key, model )
-
-					return session.update( added
-						? `Added \`${model}\` to the favourites of \`${key}\` (${favorites.length} total)`
-						: `Removed \`${model}\` from the favourites of \`${key}\` (${favorites.length} total)` )
-				} catch( error ){
-					return session.update( `Failed to change the favourites: ${error.message || error}` )
-				}
-			},
-		})
-
-		ollamaCmd.addSubcommand({
 			aliases: 'pull download',
 			description: {
 				single: 'pulls a model from Ollama library',
@@ -701,12 +776,12 @@ module.exports = {
 
 				try {
 					if( model === 'reset' ){
-						const current = LLMao.setDefaultModel( key, undefined )
+						const current = await LLMao.setDefaultModel( key, undefined )
 						return session.update( `Cleared the default for \`${key}\`, now \`${current}\`` )
 					}
 
 					if( model ){
-						const current = LLMao.setDefaultModel( key, model )
+						const current = await LLMao.setDefaultModel( key, model )
 						return session.update( `Default model for \`${key}\` set to: \`${current}\`` )
 					}
 

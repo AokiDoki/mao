@@ -31,6 +31,7 @@ String.prototype.matchFirst = function( re, cb ){
  * @property {number} [backupLimit] Number of backup files to keep.
  * @property {BakaDBCoders} [coders] Custom coders to merge with defaults.
  * @property {boolean} [debugMode] If true, saves will be pretty-printed.
+ * @property {boolean} [persist] If false, mutations stay in memory and save() writes nothing.
  */
 class BakaDB extends events {
 	defaultCoders = {
@@ -61,6 +62,7 @@ class BakaDB extends events {
 		backupLimit = 10,
 		coders,
 		debugMode = false,
+		persist = true,
 	} = {}){
 		super()
 
@@ -71,6 +73,7 @@ class BakaDB extends events {
 			...coders,
 		}
 		this.debugMode = debugMode
+		this.persist = persist
 	}
 
 	init( path ){
@@ -100,7 +103,7 @@ class BakaDB extends events {
 					this.emit( 'error-parsing-save', this.path, file, error )
 				}
 			}
-		} else {
+		} else if( this.persist ){
 			fs.mkdirSync( this.path, { recursive: true } )
 		}
 
@@ -270,6 +273,11 @@ class BakaDB extends events {
 	}
 
 	save( force = false ){
+		// A store that was never told to persist (a test loading the bot's modules) keeps
+		// every mutation in memory and writes nothing, so a harness can never touch ./bdb.
+		if( !this.persist )
+			return
+
 		if( !force && Date.now() - this.lastSave < this.saveThrottle ){
 			this.saveTimeout ??= setTimeout( () => {
 				this.save( true )
@@ -347,7 +355,7 @@ class BakaDB extends events {
 				this.timer = setInterval( () => {
 					if( this.lastSave + this.autoSaveDelay < Date.now() )
 						this.save()
-				}, 5e3 )
+				}, 5e3 ).unref()
 		} else {
 			clearInterval( this.timer )
 			delete this.timer

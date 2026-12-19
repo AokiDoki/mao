@@ -13,8 +13,10 @@ module.exports = {
 }
 
 setInterval( () => {
-	process.send( 'hb' )
-}, 5e3 )
+	// Only a forked child has the channel back to the wrapper (src/mao.js:83);
+	// a plain run, or a test that loaded this file, has no parent to send to.
+	process.send?.( 'hb' )
+}, 5e3 ).unref()
 
 const args = process.argv.slice(2)
 let wrapperPID = parseInt( args[0] )
@@ -47,6 +49,7 @@ const services = require( '@/services' )
 const numsplit = require( '@/utils/numsplit' )
 const { includeFiles } = require( '@/utils/includeFiles' )
 const sendAfterRestartMessage = require( '@/utils/sendAfterRestartMessage' )
+const isLaunchedFromMain = require( '@/isLaunchedFromMain' )
 
 async function main() {
 	// Including methods //
@@ -63,9 +66,12 @@ async function main() {
 	// End
 	module.exports.initializedIn = Math.round( Date.now() - module.exports.startedAt )
 	module.exports.initializedAt = Date.now()
-	console.log( `\n[Index] Initialization finished in ${numsplit( module.exports.initializedIn )}ms, logging in...` )
 
-	sendAfterRestartMessage()
+	if( isLaunchedFromMain ){
+		console.log( `\n[Index] Initialization finished in ${numsplit( module.exports.initializedIn )}ms, logging in...` )
+		sendAfterRestartMessage()
+	} else
+		console.log( `\n[Index] Initialized without the wrapper; not logging in` )
 }
 
 main()

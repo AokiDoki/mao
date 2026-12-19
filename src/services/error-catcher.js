@@ -79,7 +79,7 @@ module.exports = {
 				errors[id].timeout ??= setTimeout( () => {
 					errors[id].timeout = null
 					sendError( error )
-				}, MESSAGE_INTERVAL )
+				}, MESSAGE_INTERVAL ).unref()
 			}
 		}
 

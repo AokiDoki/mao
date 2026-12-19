@@ -1,0 +1,3 @@
+default:
+  name: Local Ollama
+  host: http://localhost:11434

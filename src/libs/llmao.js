@@ -281,12 +281,37 @@ class LLMao {
 		throw new ProviderConfigError( key, 'no_model', `Provider "${key}" has no default-model in ${PROVIDERS_FILE_NAME}` )
 	}
 
-	/** Sets this provider's override, or clears it with `undefined`, and returns what now applies. */
-	setDefaultModel( providerKey, model ){
+	/**
+	 * The ids the provider itself just reported, or `null` when it could not be asked
+	 * (no key, an unreachable host, a timeout, or a config-only fallback). A `null`
+	 * never rejects an id: a fault must not block work the owner asked for.
+	 */
+	async knownModels( providerKey ){
+		try {
+			const reply = await this.list( providerKey )
+			return reply.source === 'provider' ? reply.models.map( model => model.name ) : null
+		} catch {
+			return null
+		}
+	}
+
+	/**
+	 * Sets this provider's override, or clears it with `undefined`, and returns what now
+	 * applies. A non-empty id is checked against the provider's live list first; one it
+	 * does not offer raises `unknown_model` unless `force` is set (D13).
+	 */
+	async setDefaultModel( providerKey, model, { force = false } = {} ){
 		const key = providerKey || this.getCurrentProviderKey()
 		this.getProviderConfig( key )
 
 		const trimmed = typeof model === 'string' ? model.trim() : ''
+
+		if( trimmed && !force ){
+			const known = await this.knownModels( key )
+			if( known && !known.includes( trimmed ) )
+				throw new ProviderConfigError( key, 'unknown_model', `Provider "${key}" does not list "${trimmed}"; use \`--force\` to set it anyway` )
+		}
+
 		if( trimmed ) bakadb.set( DB_PATH.PROVIDER_DEFAULT_MODEL, key, trimmed )
 		else bakadb.delete( DB_PATH.PROVIDER_DEFAULT_MODEL, key )
 
@@ -317,6 +342,35 @@ class LLMao {
 		bakadb.set( DB_PATH.MODEL_FAVORITES, key, next )
 		bakadb.save()
 		return { added, favorites: next }
+	}
+
+	/**
+	 * Toggles several ids in one read-write pass (D15): every id is taken once, in the
+	 * order given, and each is added when absent and removed when present. Duplicates
+	 * inside the argument collapse to one toggle, so `fav m1 m1` adds once.
+	 * @returns {{ added: string[], removed: string[], favorites: string[] }}
+	 */
+	toggleFavorites( providerKey, ids ){
+		const key = providerKey || this.getCurrentProviderKey()
+		this.getProviderConfig( key )
+
+		const wanted = [ ...new Set(
+			( Array.isArray( ids ) ? ids : [ ids ] )
+				.map( id => ( typeof id === 'string' ? id.trim() : '' ) )
+				.filter( Boolean )
+		) ]
+
+		if( wanted.length === 0 )
+			throw new ProviderConfigError( key, 'no_model_id', 'A model id is required' )
+
+		const favorites = this.getFavorites( key )
+		const added = wanted.filter( id => !favorites.includes( id ) )
+		const removed = wanted.filter( id => favorites.includes( id ) )
+		const next = [ ...favorites.filter( id => !removed.includes( id ) ), ...added ]
+
+		bakadb.set( DB_PATH.MODEL_FAVORITES, key, next )
+		bakadb.save()
+		return { added, removed, favorites: next }
 	}
 
 	getSystemPrompt(){

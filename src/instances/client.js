@@ -10,6 +10,7 @@ const {
 const index = require( '@/index' )
 const tokens = require( '@/tokens.yml' )
 const { dateLocale = 'ru' } = require( '@/config.yml' )
+const isLaunchedFromMain = require( '@/isLaunchedFromMain' )
 
 const client = new Client({
 	restRequestTimeout: 60e3,
@@ -81,11 +82,13 @@ client.whenReady = new Promise( resolve => {
 	client.once( Events.ClientReady, resolve )
 })
 
-client.login( tokens.discord[index.flags.dev ? 'dev' : 'mao'] )
-	.catch( err => {
-		console.error( err )
-		console.log( '[Client] Failed to log in. Exit.' )
-		process.exit(2)
-	})
+if( isLaunchedFromMain ){
+	client.login( tokens.discord[index.flags.dev ? 'dev' : 'mao'] )
+		.catch( err => {
+			console.error( err )
+			console.log( '[Client] Failed to log in. Exit.' )
+			process.exit(2)
+		})
+}
 
 module.exports = client

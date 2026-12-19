@@ -7,6 +7,7 @@ module.exports = {
 		const client = require( '@/instances/client' )
 		const serviceManager = require( '@/instances/service-manager' )
 		const { includeFiles, logPush, logPop, logSingle } = require( '@/utils/includeFiles' )
+		const isLaunchedFromMain = require( '@/isLaunchedFromMain' )
 
 		const thisFileName = basename( __filename )
 
@@ -42,13 +43,15 @@ module.exports = {
 			cwd: root,
 		})
 
-		// Boot up enabled services after login //
-		client.whenReady.then( async () => {
-			console.log()
+		if( isLaunchedFromMain ){
+			// Boot up enabled services after login //
+			client.whenReady.then( async () => {
+				console.log()
 
-			logPush( `Launching services` )
-				await serviceManager.boot( verboseMode )
-			logPop()
-		})
+				logPush( `Launching services` )
+					await serviceManager.boot( verboseMode )
+				logPop()
+			})
+		}
 	}
 }

@@ -4,6 +4,7 @@ require = global.alias(require)
 const { flags } = require( '@/index' )
 const { includeFiles } = require( '@/utils/includeFiles' )
 const BakaDB = require( '@/libs/bakadb' )
+const isLaunchedFromMain = require( '@/isLaunchedFromMain' )
 
 const bakadb = new BakaDB({
 	coders: {
@@ -13,6 +14,9 @@ const bakadb = new BakaDB({
 		},
 	},
 	debugMode: flags.dev,
+	// Loaded but not the bot itself (a test): every read works, every mutation
+	// stays in memory, and save() writes nothing.
+	persist: isLaunchedFromMain,
 })
 
 includeFiles({
@@ -24,9 +28,12 @@ includeFiles({
 	cwd: __dirname,
 })
 
-bakadb.init( flags.dev ? './test/bdb' : './bdb' )
+bakadb.init( flags.dev ? './dev/bdb' : './bdb' )
 
-bakadb.autoSave( 5 * 60 )
+// Only the bot keeps its own file up to date; a loaded copy never writes it.
+if( isLaunchedFromMain )
+	bakadb.autoSave( 5 * 60 )
+
 bakadb.on( 'missing-serializer', serializer => console.warn( `[BakaDB] [WARNING] Missing "${serializer}" serializer` ) )
 bakadb.on( 'missing-deserializer', deserializer => console.warn( `[BakaDB] [WARNING] Missing "${deserializer}" deserializer` ) )
 module.exports = bakadb

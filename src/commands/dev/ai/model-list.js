@@ -37,7 +37,7 @@ module.exports = function formatModelList({ key, models, favorites, defaultModel
 	lines.push( ...stale.map( id => `\`${id}\` — stale` ) )
 
 	if( lines.length === 0 )
-		lines.push( `No favourites for \`${key}\`. Use \`--all\` to see every model, or \`ai ollama favorite <model>\` to add one.` )
+		lines.push( `No favourites for \`${key}\`. Use \`--all\` to see every model, or \`ai provider model fav <model>\` to add one.` )
 
 	let footer = null
 	if( source === 'provider' ) footer = 'From the provider'

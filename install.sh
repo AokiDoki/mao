@@ -10,6 +10,29 @@ fi
 # Scripts dir
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Options
+INSTALL_SERVICE=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-service)
+      INSTALL_SERVICE=0
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--no-service]"
+      echo
+      echo "  --no-service  Install dependencies and configs only; skip installing"
+      echo "                and enabling the mao.service systemd unit."
+      echo "  -h, --help    Show this help."
+      exit 0
+      ;;
+    *)
+      echo "- [ERROR] Unknown argument: $arg"
+      echo "Usage: $0 [--no-service]"
+      exit 1
+      ;;
+  esac
+done
+
 # Service paths
 PATH_TO_MAO_SERVICE="$BASE_DIR/mao.service"
 PATH_IN_SYSTEMD="/etc/systemd/system/mao.service"
@@ -29,7 +52,9 @@ for f in launch-config.sh launch-command.sh start.sh stop.sh; do
 done
 
 # Install and enable systemd service
-if [[ -f "$PATH_TO_MAO_SERVICE" ]]; then
+if [[ "$INSTALL_SERVICE" -eq 0 ]]; then
+  echo "- [SKIPPED] --no-service given; not installing mao.service"
+elif [[ -f "$PATH_TO_MAO_SERVICE" ]]; then
   ESCAPED_BASE_DIR="${BASE_DIR//\\/\\\\}"
   ESCAPED_BASE_DIR="${ESCAPED_BASE_DIR//|/\\|}"
   ESCAPED_BASE_DIR="${ESCAPED_BASE_DIR//&/\\&}"

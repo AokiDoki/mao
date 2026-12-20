@@ -36,6 +36,7 @@ const client = new Client({
 		IntentsBitField.Flags.GuildIntegrations,
 		IntentsBitField.Flags.GuildVoiceStates,
 		IntentsBitField.Flags.GuildMessages,
+		IntentsBitField.Flags.GuildMessageTyping,
 		IntentsBitField.Flags.GuildMessageReactions,
 		IntentsBitField.Flags.MessageContent,
 	],

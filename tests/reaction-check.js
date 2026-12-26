@@ -33,7 +33,7 @@ for( const key of ['instances/client', 'instances/client.js'] ){
 	require.cache[id] = { id, filename: id, loaded: true, exports: clientStub }
 }
 
-const assistant = require( '../src/instances/assistant.js' )
+const assistant = require( '../src/instances/assistant/index.js' )
 const { REACTION_FALLBACK_BY_VIBE } = require( '../src/constants/ai.js' )
 
 // Reactions are unicode only, so the client stub needs no emoji cache.

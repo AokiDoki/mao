@@ -23,6 +23,8 @@ module.exports = {
 		MEMORY_USERS:		"ai/memory/users",
 		/** channelId -> { summary: string, throughId: string, throughTimestamp: number, updatedAt: number } */
 		MEMORY_CHANNELS:	"ai/memory/channels",
+		/** contentHash -> { text, seconds }; one description per file, reused on every turn. */
+		MEDIA_DIGESTS:		"ai/mediaDigests",
 	},
 
 	/** The client family an entry in completion-providers.yml speaks. */
@@ -338,6 +340,33 @@ If you call the tool, call it once and say nothing else. If you do not, answer w
 		},
 	},
 
+	/** The video half of the planning pass: the model chooses, code never does (R6, D8). */
+	WATCH_VIDEO_TOOL: {
+		type: 'function',
+		function: {
+			name: 'watchVideo',
+			description: 'Watch one attached video and get a description of what it shows and says. Use it when the message under discussion is about that clip.',
+			parameters: {
+				type: 'object',
+				properties: {
+					messageIndex: {
+						type: 'integer',
+						description: 'The [n] number of the transcript line whose attachment is the video to watch.',
+					},
+				},
+				required: ['messageIndex'],
+			},
+		},
+	},
+
+	MEDIA_TOOL_PROMPT: `You can also watch a video with the watchVideo tool. A transcript line whose attachment reads [video — not watched] is a clip nobody has watched yet.
+Call watchVideo with that line's [n] number when the message marked >>> asks about the clip, points at it, reacts to what is in it, or when answering well needs what the clip shows.
+When nobody referred to the clip, the choice is yours: call it if what the reply should address is likely to be in the clip, and leave it unwatched if it is only attached in passing. No wording test decides this for you.
+Never call it when the tag shows a length such as [video 0:32] or a bare [video], or when the line carries [not analyzed]: that clip already has a description for the reply, or it was tried and could not be analyzed.
+Use at most one tool per turn: either watchVideo or webSearch, never both.`,
+
+	/** Joined with the video half at the end of this file into `PLANNING_TOOL_PROMPT` (T36). */
+
 	/**
 	 * The web search tool (src/ai-tools/tavily.js) and the reply path that
 	 * uses it share these numbers: one source for the request, the preamble,
@@ -359,4 +388,34 @@ If you call the tool, call it once and say nothing else. If you do not, answer w
 		COOLDOWN_MS: 900e3,
 		TASK_NOTE: 'The web search results above come from a live search just now: prefer them for current facts, and do not list their links yourself.',
 	},
+
+	/**
+	 * The media path (src/libs/media.js) reads every bound from here, so a
+	 * number tuned later is tuned once.
+	 */
+	MEDIA: {
+		MAX_IMAGE_BYTES: 8e6,
+		MAX_AUDIO_BYTES: 16e6,
+		MAX_VIDEO_BYTES: 64e6,
+		/** The first minute of a clip: ~60 frames, which the native API samples at 1 fps. */
+		MAX_VIDEO_SECONDS: 60,
+		/** How many files one reply may analyze; the rest keep their tag (D11). */
+		MAX_ATTACHMENTS_PER_TURN: 3,
+		/** Below this a digest is a model that answered nothing, so it is not stored (E10). */
+		MIN_DIGEST_CHARS: 20,
+		DIGEST_MAX_CHARS: 1200,
+		/** 30 days (D3). */
+		DIGEST_TTL_MS: 30 * 24 * 60 * 60e3,
+		ANALYZE_TIMEOUT_MS: 45000,
+		DOWNLOAD_TIMEOUT_MS: 60000,
+		FFMPEG_TIMEOUT_MS: 120000,
+		/** The image mimes the compatible endpoint takes as data URLs. */
+		IMAGE_MIMES: ['image/jpeg', 'image/png', 'image/webp', 'image/gif'],
+		/** What a failed analysis leaves on the attachment line (R7, D12). */
+		NOT_ANALYZED: '[not analyzed]',
+	},
 }
+
+// The whole planning prompt: one pass carries the search rules, then the video
+// rules, so a media change can never retune search (T36).
+module.exports.PLANNING_TOOL_PROMPT = [ module.exports.SEARCH_TOOL_PROMPT, module.exports.MEDIA_TOOL_PROMPT ].join( '\n\n' )

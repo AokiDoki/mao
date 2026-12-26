@@ -21,10 +21,12 @@ const {
 	DEFAULT_CANONICAL_OPTIONS,
 	OPTION_MAP,
 	LEGACY_OPTION_NAMES,
+	MEDIA,
 } = require( '@/constants/ai' )
 const { root } = require( '@/index' )
 const bakadb = require( '@/instances/bakadb' )
 const formatBytes = require( '@/utils/formatBytes' )
+const Media = require( '@/libs/media' )
 const { OpenAIStreamAdapter, mapMessages, mapToolCalls, toDoneReason, toReasoningEffort, toResponseFormat, wrapRequestError, isAbort } = require( './openai-stream' )
 
 const PROVIDERS_FILE_NAME = 'completion-providers.yml'
@@ -1282,7 +1284,10 @@ class LLMao {
 			.join( ', ' )
 
 		const description = attachment.description ? ` — ${attachment.description}` : ''
-		return `Attached file: ${attachment.name || 'unnamed file'}${details ? ` (${details})` : ''}${description}`
+		const tag = Media.tagFor( attachment )
+		const failed = tag && Media.isFailed( attachment ) ? ` ${MEDIA.NOT_ANALYZED}` : ''
+
+		return `Attached file: ${attachment.name || 'unnamed file'}${details ? ` (${details})` : ''}${description}${tag ? ` ${tag}` : ''}${failed}`
 	}
 
 	/**

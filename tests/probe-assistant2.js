@@ -36,7 +36,7 @@ stub( 'src/libs/printify.js', s => s )
 stub( 'src/libs/message-manager/response.js', { splitMessageMarkdown: s => [ s ] } )
 
 try {
-	const assistant = require( '../src/instances/assistant.js' )
+	const assistant = require( '../src/instances/assistant/index.js' )
 	console.log( 'LOADED', typeof assistant, typeof assistant.planToolCall, typeof assistant.parseToolArguments )
 	console.log( 'object ->', assistant.parseToolArguments({ a: 1 }) )
 	console.log( 'string ->', assistant.parseToolArguments('{"a":1}') )

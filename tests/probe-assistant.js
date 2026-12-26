@@ -40,7 +40,7 @@ for( const p of [ 'src/instances/meta-data-store.js', 'src/instances/meta-data-s
 }
 
 try {
-	const assistant = require( '../src/instances/assistant.js' )
+	const assistant = require( '../src/instances/assistant/index.js' )
 	console.log( 'LOADED', typeof assistant, typeof assistant.planToolCall, typeof assistant.parseToolArguments )
 	console.log( 'parse object ->', assistant.parseToolArguments({ a: 1 }) )
 	console.log( 'parse string ->', assistant.parseToolArguments('{"a":1}') )

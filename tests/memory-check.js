@@ -99,7 +99,7 @@ stub( 'instances/bakadb/index.js', stubDb )
 stub( 'instances/bakadb/index', stubDb )
 
 const LLMao = require( '../src/libs/llmao.js' )
-const assistant = require( '../src/instances/assistant.js' )
+const assistant = require( '../src/instances/assistant/index.js' )
 const { MAX_FACTS_PER_USER, MAX_PINNED_FACTS_PER_USER, MAX_FACT_LENGTH, MAX_CHANNEL_SUMMARY_LENGTH, MAX_MEMORY_NOTICE_LENGTH, MEMORY_NOTICE, MEMORY_NOTICE_SCHEMA, MEMORY_CURATION_SCHEMA, MEMORY_FACT_SCHEMA } = require( '../src/constants/ai.js' )
 
 // Build fake transcript entries, one minute apart.

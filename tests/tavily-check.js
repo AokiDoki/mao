@@ -414,7 +414,7 @@ async function replyCases(){
 		})
 	}
 
-	await check( 'the planning pass is given the webSearch tool and time limit', async() => {
+	await check( 'the planning pass is given both tools and the time limit', async() => {
 		const context = withAssistant({
 			plan: { query: 'latest node release' },
 			search: { available: true, query: 'latest node release', results: [] },
@@ -422,11 +422,14 @@ async function replyCases(){
 		await respond( context )
 
 		const planCall = context.calls.find( call => call.stream === false )
-		assert( Array.isArray( planCall?.tools ) && planCall.tools.length === 1, 'no tools passed' )
+		assert( Array.isArray( planCall?.tools ) && planCall.tools.length === 2, 'no tools passed' )
 		assert( planCall.tools[0].function.name === 'webSearch', `wrong tool ${JSON.stringify( planCall.tools[0] )}` )
 		assert( planCall.tools[0].function.parameters.required.includes( 'query' ), 'query is not required' )
+		assert( planCall.tools[1].function.name === 'watchVideo', `wrong second tool ${JSON.stringify( planCall.tools[1] )}` )
+		assert( planCall.tools[1].function.parameters.required.includes( 'messageIndex' ), 'messageIndex is not required' )
+		assert( /Use it when the message under discussion is about that clip/.test( planCall.tools[1].function.description ), 'the tool description leaves the decision to the model' )
 		assert( planCall.think === false && planCall.signal, 'planning think or abort signal missing' )
-		assert( planCall.messages.at( -1 ).content === constants.SEARCH_TOOL_PROMPT, 'tool prompt not last' )
+		assert( planCall.messages.at( -1 ).content === constants.PLANNING_TOOL_PROMPT, 'tool prompt not last' )
 	})
 
 	await check( 'a tool call leads to one search, the preamble and the Sources block', async() => {
